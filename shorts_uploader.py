@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+from __future__ import annotations
 import os
 import sys
 import re
@@ -137,9 +138,53 @@ TEMPLATES_SPECIAL_FEATS = {
         "MIDAIR RAIL FLICK! SNIPED OUT OF THE SKY 🎯⚡ {player} vs {enemy}",
         "SKEET SHOOTING MIDAIR RAIL! 🎯💀 {player} vs {enemy}"
     ],
+    "Headshot Kill": [
+        "HEADSHOT KILL! PINPOINT PRECISION 🎯💀 {player} vs {enemy}",
+        "CLEAN HEADSHOT FINISH! 🎯⚡ {player} vs {enemy}"
+    ],
+    "First Frag": [
+        "FIRST FRAG! INSTANT OPENING ELIMINATION ⚡💀 {player} vs {enemy}",
+        "LIGHTNING-FAST FIRST FRAG! 🔥🎯 {player} vs {enemy}"
+    ],
+    "Perforated / Collateral": [
+        "PERFORATED! PIERCING COLLATERAL RAIL 🎯💥 {player} vs {enemy}",
+        "SHREDDED THROUGH THE TARGET! PERFORATED 💀⚡ {player} vs {enemy}"
+    ],
+    "Combo Kill": [
+        "CLEAN COMBO KILL! MULTI-WEAPON FINISH 💥⚡ {player} vs {enemy}",
+        "DEVASTATING WEAPON COMBO! 🔥🎯 {player} vs {enemy}"
+    ],
+    "Rampage": [
+        "RAMPAGE! UNSTOPPABLE FRAG STREAK 🔥💀 {player} vs {enemy}",
+        "ON A RAMPAGE IN ARENA! ⚡🔥 {player} vs {enemy}"
+    ],
+    "Revenge Frag": [
+        "SWEET REVENGE FRAG! PAYBACK DELIVERED 💀🔥 {player} vs {enemy}",
+        "INSTANT REVENGE ELIMINATION! ⚡🎯 {player} vs {enemy}"
+    ],
+    "Accuracy Medal": [
+        "ACCURACY MEDAL! SURGICAL PRECISION 🎯⚡ {player} vs {enemy}",
+        "PINPOINT ACCURACY! LASER AIM 🎯🔥 {player} vs {enemy}"
+    ],
+    "Double Frag": [
+        "DOUBLE FRAG! TWO DOWN IN CLAN ARENA 💀⚡ {player} vs {enemy}",
+        "BACK-TO-BACK ELIMINATIONS! DOUBLE FRAG 🔥💀 {player} vs {enemy}"
+    ],
+    "400 Damage Grenade": [
+        "400 DAMAGE NADE! (100x4 AT ONCE) 😱🤯 {player} vs {enemy}",
+        "MASSIVE 400 DMG QUAD-HIT GRENADE! 💥🤯 {player}"
+    ],
+    "2 Direct Rockets": [
+        "2 DIRECT ROCKETS TO THE FACE! 🚀💥 {player} vs {enemy}",
+        "DOUBLE DIRECT ROCKET ELIMINATION! 🚀💀 {player} vs {enemy}"
+    ],
     "Clutch / Wipeout": [
         "1vX CLAN ARENA CLUTCH! UNREAL WIPEOUT 💀🔥 {player} vs {enemy}",
         "IMPOSSIBLE CLAN ARENA CLUTCH! 🚀🎯 {player} vs {enemy}"
+    ],
+    "Clutch Duel / Death": [
+        "INTENSE ARENA DUEL! 💀🔥 {player} vs {enemy}",
+        "CHAOTIC CLAN ARENA EXCHANGE! 💥⚡ {player} vs {enemy}"
     ]
 }
 
@@ -192,17 +237,22 @@ def load_config():
     return defaults
 
 IGNORE_WORDS = {
-    'bridge', 'upper floor', 'lower floor', '2nd floor', 'rocket launcher', 'courtyard', 
+    'bridge', 'upper floor', 'lower floor', '2nd floor', 'rocket launcher', 'courtyard',
     'courtyard 2nd', 'shotgun', 'railgun', 'rocket stairwell', 'hyway', 'red team', 'blue team',
     'fight!', 'fight', 'round begins in', 'round', 'begins', 'fog pit', 'upper cou', 'hallway',
     'fps', '250fps', '250f', 'mega', 'quad', 'stairs', 'the', 'and', 'red', 'blue', 'draw',
     'k/d', 'score', 'score k/d', 'score k', 'teams are tied', 'ping', 'time', 'dmg', 'acc', 'lead', 'tied',
-    'red wins the round', 'matchinprogress', 'players',
-    'player stats', 'player', 'player (6/6)', 'dmg weap', 'item to use', 'no item to use', 'item to u',
+    'red wins the round', 'blue wins the round', 'matchinprogress', 'match in progress', 'players',
+    'player stats', 'player', 'player (6/6)', 'dmg weap',
+    'item to use', 'no item to use', 'item to u', 'noitem', 'noitemtouse',
     'dead and gone', 'dead and',
     'aerowalk', 'verticalvengeance', 'overkill', '12players', 'veap', 'the last s', 'last s',
-    'grinder', 'beams', 'blood run', 'the last standing', 'live', 'quake live', 'quake', 'quakelive',
-    'dead', 'noitem', 'noitemtouse', 'no item to use', 'team'
+    'grinder', 'beams', 'blood run', 'the last standing', 'last standing', 'you are the',
+    'you are the last standing', 'live', 'quake live', 'quake', 'quakelive', 'dead', 'team',
+    'madhouse', 'space chamber', 'campgrounds', 'trinity', 'electrichead', 'quarantine',
+    'use personal teleporter', 'use personal', 'personal teleporter', 'teleporter',
+    'warmup', 'spectators', 'vote now', 'voting ends', 'place with', '1st place', '2nd place', '3rd place',
+    '000', '00', 'quak', 'quaki', 'guak', 'guake', 'cua', 'cuake', 'by'
 }
 
 def clean_player_name(raw: str, server_players: list = None, player_name: str = 'Player') -> str:
@@ -214,8 +264,12 @@ def clean_player_name(raw: str, server_players: list = None, player_name: str = 
     # Explicitly preserve valid Quake symbol gamer tags like '^'
     if s.rstrip('.') == '^':
         return '^'
-    # Reject scoreboard table headers and UI indicators
+    # Reject scoreboard table headers, placement lines, and UI indicators
     if re.search(r'\b(score\s*k/?d|k/?d|dmg\s*weap|player\s*\(\d+/\d+\))\b', s, re.I):
+        return ''
+    if re.search(r'\b(1st|2nd|3rd|\d+th)\s+place\b|\bplace\s+with\b', s, re.I):
+        return ''
+    if re.search(r'\b(joined\s+the|disconnected|entered\s+the\s+game|personal\s+teleporter)\b', s, re.I):
         return ''
     if 'score' in s.lower() and ('k' in s.lower() or 'd' in s.lower()):
         return ''
@@ -226,7 +280,9 @@ def clean_player_name(raw: str, server_players: list = None, player_name: str = 
         return '^'
     if not s or s.lower() in IGNORE_WORDS or s.isdigit():
         return ''
-    if s.lower() in ['live', 'quake', 'quakelive', 'dead', 'loe', 'oe', 'item', 'team']:
+    if re.match(r'^[0Oo\[\]]+$', s):
+        return ''
+    if s.lower() in ['live', 'quake', 'quakelive', 'dead', 'loe', 'oe', 'joe', 'item', 'team']:
         return ''
     if re.search(r'\b(score\s+k/?d|k/?d|dmg\s+weap|player\s*\(\d+/\d+\))\b', s, re.I):
         return ''
@@ -234,11 +290,12 @@ def clean_player_name(raw: str, server_players: list = None, player_name: str = 
         return ''
     if re.match(r'^k/?d$', s, re.I):
         return ''
-    if s.lower() in [player_name.lower(), 'player', 'you']:
+    p_low = (player_name or 'Player').lower().rstrip('_')
+    if s.lower() in ['player', 'you'] or (p_low and s.lower().rstrip('_') == p_low):
         return ''
     if server_players:
         import difflib
-        matches = difflib.get_close_matches(s, server_players, n=1, cutoff=0.7)
+        matches = difflib.get_close_matches(s, server_players, n=1, cutoff=0.72)
         if matches:
             return matches[0]
         if len(s) >= 3:
@@ -247,264 +304,981 @@ def clean_player_name(raw: str, server_players: list = None, player_name: str = 
                     return sp
     return s.strip()
 
-def analyze_video_gameplay(video_path: str, player_name: str = 'Player') -> dict:
-    """
-    Automatically analyzes the video using computer vision & OCR
-    to detect enemy names, weapon used, and combat feats with zero user input.
-    Prioritizes:
-      1. Center Frag Announcement ('You fragged <Victim>.')
-      2. Top-Left Killfeed ('<Player> [icon] <Victim>')
-      3. In-Combat Crosshair Nameplate during damage
-    Completely avoids bystander names from the server scoreboard/roster.
-    """
-    result = {"enemy": "", "weapon": "Railgun", "feat": ""}
-    try:
-        import cv2
-        from collections import Counter
+def _names_similar(a: str, b: str) -> bool:
+    na = re.sub(r'[^a-z0-9\^]', '', (a or '').lower())
+    nb = re.sub(r'[^a-z0-9\^]', '', (b or '').lower())
+    if not na or not nb:
+        return False
+    if na == nb:
+        return True
+    if na == '^' or nb == '^':
+        return na == nb
+    if min(len(na), len(nb)) >= 3 and (na in nb or nb in na):
+        return True
+    if min(len(na), len(nb)) >= 3:
+        import difflib
+        if difflib.SequenceMatcher(None, na, nb).ratio() >= 0.68:
+            return True
+    return False
+
+def _pick_better_name(a: str, b: str, known_players: list = None) -> str:
+    if not a:
+        return b
+    if not b:
+        return a
+    if known_players:
+        kp_low = {k.lower(): k for k in known_players}
+        if a.lower() in kp_low:
+            return kp_low[a.lower()]
+        if b.lower() in kp_low:
+            return kp_low[b.lower()]
+    # Prefer name without stray leading 'l ' artifact or longer clean name
+    if re.match(r'^[lI1]\s+', b) and not re.match(r'^[lI1]\s+', a):
+        return a
+    if re.match(r'^[lI1]\s+', a) and not re.match(r'^[lI1]\s+', b):
+        return b
+    return a if len(a) >= len(b) else b
+_OCR_ENGINE = None
+_HUD_TEMPLATES = None
+_SCALED_MEDAL_CACHE = {}
+_SCALED_WEP_CACHE = {}
+_TIMELINE_CACHE = {}
+_SERVER_INFO_CACHE = {"ts": 0.0, "info": None}
+
+def get_ocr_engine():
+    global _OCR_ENGINE
+    if _OCR_ENGINE is None:
+        try:
+            import onnxruntime as ort
+            if not getattr(ort.SessionOptions.__init__, "_arena_patched", False):
+                _orig_ort_init = ort.SessionOptions.__init__
+                def _patched_ort_init(self, *args, **kwargs):
+                    _orig_ort_init(self, *args, **kwargs)
+                    self.intra_op_num_threads = 2
+                    self.inter_op_num_threads = 2
+                _patched_ort_init._arena_patched = True
+                ort.SessionOptions.__init__ = _patched_ort_init
+        except Exception:
+            pass
         from rapidocr_onnxruntime import RapidOCR
+        _OCR_ENGINE = RapidOCR(use_angle_cls=False)
+    return _OCR_ENGINE
 
-        engine = RapidOCR()
-        cap = cv2.VideoCapture(video_path)
-        fps = cap.get(cv2.CAP_PROP_FPS) or 60.0
-        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        if total_frames <= 0:
-            return result
-        duration = total_frames / fps
+def discover_quake_pk3_path():
+    env_pk3 = os.environ.get("QUAKE_PK3_PATH")
+    if env_pk3 and Path(env_pk3).is_file():
+        return Path(env_pk3)
+    if QUAKE_PK3_PATH.is_file():
+        return QUAKE_PK3_PATH
+    import glob
+    for cand in glob.glob(os.path.expanduser("~/.local/share/Steam/steamapps/common/Quake Live/baseq3/pak00.pk3")):
+        if Path(cand).is_file():
+            return Path(cand)
+    return None
 
-        # Sample 12 frames across the clip weighted towards combat/kill action
-        percentages = [0.35, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95]
+WEAPON_ICON_NAMES = {
+    "iconw_rocket": "Rocket Launcher",
+    "iconw_railgun": "Railgun",
+    "iconw_lightning": "Lightning Gun",
+    "iconw_plasma": "Plasma Gun",
+    "iconw_shotgun": "Shotgun",
+    "iconw_grenade": "Grenade Launcher",
+    "iconw_machinegun": "Machinegun",
+    "iconw_gauntlet": "Gauntlet",
+    "iconw_bfg": "BFG",
+    "teleporter": "Telefrag",
+}
 
-        frag_victims = Counter()
-        roster_victims = Counter()
-        killfeed_victims = Counter()
-        combat_names = Counter()
-        frag_weapons = Counter()
-        weapon_scores = Counter()
-        has_double_rail = False
-        has_triple_rail = False
-        rail_hit_count = 0
-        has_air_rocket_medal = False
-        has_excellent_medal = False
-        is_telefrag = False
-        is_game_ending = False
-        has_humiliation = False
-        player_died = False
+MEDAL_LABELS = {
+    "medal_midair": "Midair",
+    "medal_impressive": "Impressive",
+    "medal_excellent": "Excellent",
+    "medal_firstfrag": "First Frag",
+    "medal_headshot": "Headshot",
+    "medal_perforated": "Perforated",
+    "medal_combokill": "Combo Kill",
+    "medal_rampage": "Rampage",
+    "medal_revenge": "Revenge",
+    "medal_accuracy": "Accuracy",
+    "medal_gauntlet": "Humiliation",
+    "medal_quadgod": "Quad God",
+    "medal_perfect": "Perfect",
+}
 
-        # Pre-fetch server players for fuzzy matching OCR text
+def get_quake_hud_templates():
+    global _HUD_TEMPLATES
+    if _HUD_TEMPLATES is not None:
+        return _HUD_TEMPLATES
+    medals = {}
+    weapons = {}
+    specials = {}
+    pk3 = discover_quake_pk3_path()
+    if pk3:
+        try:
+            import zipfile
+            import cv2
+            import numpy as np
+            with zipfile.ZipFile(pk3, "r") as zf:
+                for n in zf.namelist():
+                    if n.startswith("menu/medals/medal_") and n.endswith(".png"):
+                        arr = np.frombuffer(zf.read(n), np.uint8)
+                        im = cv2.imdecode(arr, cv2.IMREAD_UNCHANGED)
+                        if im is not None and im.ndim == 3 and im.shape[2] == 4:
+                            medals[Path(n).stem] = im
+                    elif (n.startswith("icons/iconw_") or n in ("icons/teleporter.png", "icons/headshot.png", "icons/skull_red.png", "icons/skull_blue.png")) and n.endswith(".png"):
+                        arr = np.frombuffer(zf.read(n), np.uint8)
+                        im = cv2.imdecode(arr, cv2.IMREAD_UNCHANGED)
+                        if im is not None and im.ndim == 3 and im.shape[2] == 4:
+                            stem = Path(n).stem
+                            nz = im[:, :, 3] > 60
+                            mean_bgr = im[:, :, :3][nz].mean(axis=0) if np.any(nz) else np.array([128.0, 128.0, 128.0])
+                            if stem in WEAPON_ICON_NAMES:
+                                weapons[stem] = (im, WEAPON_ICON_NAMES[stem], mean_bgr)
+                            else:
+                                specials[stem] = (im, stem, mean_bgr)
+        except Exception as e:
+            print("Quake HUD template load notice:", e)
+    _HUD_TEMPLATES = (medals, weapons, specials)
+    return _HUD_TEMPLATES
+
+def _get_scaled_medals(sz: int) -> list:
+    if sz in _SCALED_MEDAL_CACHE:
+        return _SCALED_MEDAL_CACHE[sz]
+    medals, _, _ = get_quake_hud_templates()
+    if not medals:
+        _SCALED_MEDAL_CACHE[sz] = []
+        return []
+    import cv2
+    import numpy as np
+    out = []
+    for m_name, tmpl in medals.items():
+        tr = cv2.resize(tmpl, (sz, sz), interpolation=cv2.INTER_AREA)
+        ta = tr[:, :, 3:4].astype(np.float32) / 255.0
+        comp = (tr[:, :, :3].astype(np.float32) * ta).astype(np.uint8)
+        out.append((m_name, comp))
+    _SCALED_MEDAL_CACHE[sz] = out
+    return out
+
+def _get_scaled_weapons(sz: int) -> list:
+    if sz in _SCALED_WEP_CACHE:
+        return _SCALED_WEP_CACHE[sz]
+    _, weapons, _ = get_quake_hud_templates()
+    if not weapons:
+        _SCALED_WEP_CACHE[sz] = []
+        return []
+    import cv2
+    import numpy as np
+    out = []
+    for stem, (tmpl, wep_name, mean_bgr) in weapons.items():
+        tr = cv2.resize(tmpl, (sz, sz), interpolation=cv2.INTER_AREA)
+        ta = tr[:, :, 3:4].astype(np.float32) / 255.0
+        comp = (tr[:, :, :3].astype(np.float32) * ta).astype(np.uint8)
+        mask_sz = tr[:, :, 3] > 80
+        out.append((stem, wep_name, mean_bgr, comp, mask_sz))
+    _SCALED_WEP_CACHE[sz] = out
+    return out
+
+def _detect_award_medals(frame) -> list:
+    import cv2
+    import numpy as np
+    h, w, _ = frame.shape
+    award_roi = frame[int(h * 0.06):int(h * 0.18), int(w * 0.44):int(w * 0.56)]
+    if award_roi.size == 0:
+        return []
+    sz = max(24, int(round(h * 96 / 1440)))
+    scaled_medals = _get_scaled_medals(sz)
+    if not scaled_medals or award_roi.shape[0] < sz or award_roi.shape[1] < sz:
+        return []
+    hits = []
+    for m_name, comp in scaled_medals:
+        res = cv2.matchTemplate(award_roi, comp, cv2.TM_CCOEFF_NORMED)
+        _, mv, _, _ = cv2.minMaxLoc(res)
+        if np.isfinite(mv) and mv >= 0.72:
+            hits.append((m_name, float(mv)))
+    hits.sort(key=lambda x: -x[1])
+    return hits
+
+def _match_weapon_in_patch(roi_bgr, sizes) -> tuple:
+    import cv2
+    import numpy as np
+    if roi_bgr.size == 0:
+        return None, 0.0, None
+    best_wep = None
+    best_score = 0.0
+    best_loc = None
+    for sz in sizes:
+        if roi_bgr.shape[0] < sz or roi_bgr.shape[1] < sz:
+            continue
+        for stem, wep_name, mean_bgr, comp, mask_sz in _get_scaled_weapons(sz):
+            res = cv2.matchTemplate(roi_bgr, comp, cv2.TM_CCOEFF_NORMED)
+            _, mv, _, ml = cv2.minMaxLoc(res)
+            if not np.isfinite(mv) or mv < 0.62:
+                continue
+            if np.sum(mask_sz) >= 10:
+                patch = roi_bgr[ml[1]:ml[1] + sz, ml[0]:ml[0] + sz]
+                p_bgr = patch[mask_sz].mean(axis=0)
+                t_norm = np.linalg.norm(mean_bgr) + 1e-6
+                p_norm = np.linalg.norm(p_bgr) + 1e-6
+                cos_sim = float(np.dot(p_bgr, mean_bgr) / (p_norm * t_norm))
+                if stem != "teleporter" and cos_sim < 0.78:
+                    continue
+                # Check HSV hue separation (prevents orange shotgun vs red rocket confusion)
+                if stem != "teleporter":
+                    p_hsv = cv2.cvtColor(np.uint8([[p_bgr]]), cv2.COLOR_BGR2HSV)[0, 0]
+                    t_hsv = cv2.cvtColor(np.uint8([[mean_bgr]]), cv2.COLOR_BGR2HSV)[0, 0]
+                    if t_hsv[1] > 80 and p_hsv[1] > 60:
+                        dh = abs(int(p_hsv[0]) - int(t_hsv[0]))
+                        dh = min(dh, 180 - dh)
+                        if dh > 14:
+                            continue
+            if mv > best_score:
+                best_score = float(mv)
+                best_wep = wep_name
+                best_loc = (ml[0], ml[1], sz)
+    return best_wep, best_score, best_loc
+
+def _detect_active_weapon_bc(frame) -> str:
+    import cv2
+    h, w, _ = frame.shape
+    bc_tmpl_roi = frame[int(h * 0.87):int(h * 0.97), int(w * 0.41):int(w * 0.50)]
+    sz = max(24, int(round(h * 60 / 1440)))
+    wep, score, _ = _match_weapon_in_patch(bc_tmpl_roi, [sz, max(20, int(round(sz * 0.85)))])
+    if wep and score >= 0.68:
+        return wep
+
+    bc = frame[int(h * 0.88):int(h * 0.97), int(w * 0.42):int(w * 0.49)]
+    if bc.size == 0:
+        return None
+    hsv = cv2.cvtColor(bc, cv2.COLOR_BGR2HSV)
+    c_purple = cv2.countNonZero(cv2.inRange(hsv, (120, 60, 60), (165, 255, 255)))
+    c_bright_green = cv2.countNonZero(cv2.inRange(hsv, (42, 130, 165), (85, 255, 255)))
+    c_dark_green = cv2.countNonZero(cv2.inRange(hsv, (42, 120, 60), (85, 255, 164)))
+    c_red = cv2.countNonZero(cv2.bitwise_or(
+        cv2.inRange(hsv, (0, 140, 120), (10, 255, 255)),
+        cv2.inRange(hsv, (170, 140, 120), (180, 255, 255))
+    ))
+    c_orange = cv2.countNonZero(cv2.inRange(hsv, (11, 140, 140), (22, 255, 255)))
+    c_lg = cv2.countNonZero(cv2.inRange(hsv, (23, 35, 185), (38, 140, 255)))
+    c_mg = cv2.countNonZero(cv2.inRange(hsv, (22, 150, 150), (35, 255, 255)))
+    c_cyan = cv2.countNonZero(cv2.inRange(hsv, (85, 120, 120), (105, 255, 255)))
+    c_blue = cv2.countNonZero(cv2.inRange(hsv, (106, 140, 120), (125, 255, 255)))
+
+    scale_px = max(80, int(200 * (h / 1440.0) ** 2))
+    candidates = [
+        (c_purple, "Plasma Gun"),
+        (c_bright_green, "Railgun"),
+        (c_dark_green, "Grenade Launcher"),
+        (c_red, "Rocket Launcher"),
+        (c_orange, "Shotgun"),
+        (c_lg, "Lightning Gun"),
+        (c_mg, "Machinegun"),
+        (c_cyan, "Gauntlet"),
+        (c_blue, "BFG"),
+    ]
+    best_cnt, best_name = max(candidates, key=lambda x: x[0])
+    return best_name if best_cnt > scale_px else None
+
+def _is_pov_name(raw_name: str, player_name: str) -> bool:
+    s = re.sub(r'[^a-z0-9]', '', (raw_name or '').lower())
+    p = re.sub(r'[^a-z0-9]', '', (player_name or 'Player').lower())
+    if not s or not p:
+        return False
+    if s == p or p in s or (len(s) >= 3 and s in p):
+        return True
+    if len(p) >= 3 and len(s) >= 3:
+        import difflib
+        if difflib.SequenceMatcher(None, s, p).ratio() >= 0.72:
+            return True
+    return False
+
+def _parse_killfeed_rows(frame, player_name: str, server_players: list, active_frag_victims: list = None, engine=None) -> list:
+    """
+    Parses top-left killfeed rows individually so bystander kills are NEVER mixed into POV kills.
+    Returns list of dicts: {'attacker': str, 'victim': str, 'weapon': str|None, 'is_pov_kill': bool, 'is_pov_death': bool}
+    """
+    import difflib
+    if engine is None:
+        engine = get_ocr_engine()
+    h, w, _ = frame.shape
+    kf_x0 = int(w * 0.21)
+    kf_y0 = int(h * 0.01)
+    kf_roi = frame[kf_y0:int(h * 0.15), kf_x0:int(w * 0.49)]
+    if kf_roi.size == 0:
+        return []
+    res, _ = engine(kf_roi)
+    if not res:
+        return []
+
+    rows = []
+    y_tol = max(12.0, h * 0.014)
+    for box, txt, _ in res:
+        tc = txt.strip()
+        if not tc:
+            continue
+        x1 = min(p[0] for p in box)
+        x2 = max(p[0] for p in box)
+        y1 = min(p[1] for p in box)
+        y2 = max(p[1] for p in box)
+        ymid = (y1 + y2) * 0.5
+        placed = False
+        for r in rows:
+            if abs(r["ymid"] - ymid) <= y_tol:
+                r["items"].append((x1, x2, y1, y2, tc))
+                placed = True
+                break
+        if not placed:
+            rows.append({"ymid": ymid, "items": [(x1, x2, y1, y2, tc)]})
+    rows.sort(key=lambda r: r["ymid"])
+
+    icon_szs = [max(16, int(round(h * s / 1440))) for s in (28, 30, 32)]
+    active_v_low = [v.lower() for v in (active_frag_victims or []) if v]
+    parsed = []
+
+    for r in rows:
+        items = sorted(r["items"], key=lambda it: it[0])
+        full_row_txt = " ".join(it[4] for it in items)
+        if re.search(r'joined\s+the|disconnected|spectator|entered\s+the\s+game', full_row_txt, re.I):
+            continue
+
+        ry1 = max(0, int(min(it[2] for it in items)) - 6)
+        ry2 = min(kf_roi.shape[0], int(max(it[3] for it in items)) + 6)
+        # Only search for weapon icon after the attacker text start so left-edge noise can't flip attacker/victim
+        min_icon_x = max(0, int(items[0][0]) + 14)
+        icon_strip = kf_roi[ry1:ry2, min_icon_x:int(kf_roi.shape[1] * 0.72)]
+        wep_name, wep_score, wep_loc = _match_weapon_in_patch(icon_strip, icon_szs)
+        icon_cx = (min_icon_x + wep_loc[0] + wep_loc[2] * 0.5) if wep_loc else None
+
+        attacker_raw = ""
+        victim_raw = ""
+        if icon_cx is not None:
+            left_toks = [it[4] for it in items if (it[0] + it[1]) * 0.5 < icon_cx - 4]
+            right_toks = [it[4] for it in items if (it[0] + it[1]) * 0.5 > icon_cx + 4]
+            if not left_toks and not right_toks and len(items) == 1:
+                parts = re.split(r'\s+[×xX人叫/\\]+\s+|\s{2,}', items[0][4], maxsplit=1)
+                if len(parts) == 2:
+                    attacker_raw, victim_raw = parts[0].strip(), parts[1].strip()
+            else:
+                attacker_raw = " ".join(left_toks).strip()
+                victim_raw = " ".join(right_toks).strip()
+                if not victim_raw and len(left_toks) == 1:
+                    parts = re.split(r'\s+[×xX人叫/\\]+\s+|\s{2,}', left_toks[0], maxsplit=1)
+                    if len(parts) == 2:
+                        attacker_raw, victim_raw = parts[0].strip(), parts[1].strip()
+                elif not attacker_raw and len(right_toks) >= 2:
+                    attacker_raw = right_toks[0]
+                    victim_raw = " ".join(right_toks[1:]).strip()
+        elif len(items) >= 2:
+            attacker_raw = items[0][4]
+            victim_raw = " ".join(it[4] for it in items[1:]).strip()
+        else:
+            parts = re.split(r'\s+[×xX人叫/\\]+\s+|\s{2,}', items[0][4], maxsplit=1)
+            if len(parts) == 2:
+                attacker_raw, victim_raw = parts[0].strip(), parts[1].strip()
+
+        att_is_pov = _is_pov_name(attacker_raw, player_name)
+        vic_is_pov = bool(attacker_raw) and _is_pov_name(victim_raw, player_name)
+        vic_clean = clean_player_name(victim_raw, server_players, player_name=player_name) if not vic_is_pov else ""
+        att_clean = clean_player_name(attacker_raw, server_players, player_name=player_name) if not att_is_pov else player_name
+
+        # Cross-confirm kill row if active 'You fragged <Victim>.' matches right-side victim
+        if not att_is_pov and vic_clean and active_v_low:
+            for av in active_v_low:
+                if _names_similar(vic_clean, av):
+                    if not attacker_raw or _is_pov_name(attacker_raw, player_name) or len(re.sub(r'[^a-z0-9]', '', attacker_raw.lower())) <= 4:
+                        att_is_pov = True
+                        att_clean = player_name
+                    break
+
+        parsed.append({
+            "attacker": att_clean or attacker_raw,
+            "victim": vic_clean,
+            "victim_raw": victim_raw,
+            "weapon": wep_name,
+            "wep_score": wep_score,
+            "is_pov_kill": att_is_pov and not vic_is_pov,
+            "is_pov_death": vic_is_pov and not att_is_pov,
+            "telefrag": (wep_name == "Telefrag") or bool(re.search(r'telefrag', full_row_txt, re.I)),
+        })
+    return parsed
+
+def _extract_audio_envelope(video_path: str, bin_sec: float = 0.05) -> list:
+    wav_path = f"/tmp/aud_env_{os.getpid()}_{int(time.time() * 1000)}.wav"
+    try:
+        res = subprocess.run(
+            ["ffmpeg", "-y", "-i", video_path, "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", wav_path],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+        if res.returncode != 0 or not os.path.exists(wav_path):
+            return []
+        import wave, struct, math
+        with wave.open(wav_path, "rb") as w:
+            sr = w.getframerate() or 16000
+            n = w.getnframes()
+            if n < 160:
+                return []
+            samples = struct.unpack(f"<{n}h", w.readframes(n))
+        step = max(1, int(round(sr * bin_sec)))
+        env = []
+        for i in range(0, len(samples), step):
+            chunk = samples[i:i + step]
+            if not chunk:
+                break
+            rms = math.sqrt(sum(x * x for x in chunk) / len(chunk))
+            pk = max(abs(x) for x in chunk)
+            env.append(((i + len(chunk) * 0.5) / sr, rms, pk))
+        return env
+    except Exception:
+        return []
+    finally:
+        if os.path.exists(wav_path):
+            try:
+                os.remove(wav_path)
+            except OSError:
+                pass
+
+def analyze_video_timeline(video_path: str, player_name: str = "Player", max_duration: float = None, server_players: list = None) -> dict:
+    """
+    Single sequential scan of the video extracting:
+      - Exact frag announcement onsets ('You fragged <Victim>.')
+      - Verified pak00.pk3 medal icon onsets (midair, impressive, excellent, firstfrag, accuracy, etc.)
+      - Row-parsed killfeed kills & deaths with exact weapon icon matching
+      - Active bottom-center weapon timeline
+      - Deduplicated damage numbers + spatial coords (cx, cy) & visual flash spikes
+      - Player death / round win / respawn countdown events (including FFA scoreboard footer deaths)
+      - Audio RMS envelope for exact impact frame alignment
+    Cached in memory per clip/limit/player so cut detection, gameplay analysis, and slow-mo climax share one pass.
+    """
+    import cv2
+    import numpy as np
+
+    p = Path(video_path)
+    try:
+        st = p.stat()
+        sig = (str(p.resolve()), st.st_mtime_ns, st.st_size, player_name, round(float(max_duration), 2) if max_duration else None)
+    except OSError:
+        sig = (str(video_path), 0, 0, player_name, round(float(max_duration), 2) if max_duration else None)
+
+    if sig in _TIMELINE_CACHE:
+        return _TIMELINE_CACHE[sig]
+
+    if server_players is None:
         server_players = []
         try:
-            s_info = get_quake_server_info()
-            server_players = s_info.get("players", [])
+            now_s = time.time()
+            if _SERVER_INFO_CACHE["info"] is not None and (now_s - _SERVER_INFO_CACHE["ts"]) < 60.0:
+                server_players = _SERVER_INFO_CACHE["info"].get("players", [])
+            else:
+                s_info = get_quake_server_info()
+                _SERVER_INFO_CACHE["ts"] = now_s
+                _SERVER_INFO_CACHE["info"] = s_info
+                server_players = s_info.get("players", [])
         except Exception:
             pass
 
-        for pct in percentages:
-            ts = duration * pct
-            cap.set(cv2.CAP_PROP_POS_MSEC, ts * 1000)
-            ret, frame = cap.read()
-            if not ret:
-                continue
-            h, w, _ = frame.shape
-
-            # Weapon check from bottom-center active weapon icon (to the left of ammo counter)
-            # Scoped to icon area: h: 0.86..0.98, w: 0.43..0.49
-            bc = frame[int(h * 0.86):int(h * 0.98), int(w * 0.43):int(w * 0.49)]
-            hsv = cv2.cvtColor(bc, cv2.COLOR_BGR2HSV)
-            mask_purple = cv2.inRange(hsv, (120, 60, 60), (165, 255, 255))
-            mask_green = cv2.inRange(hsv, (35, 100, 100), (85, 255, 255))
-            mask_red = cv2.bitwise_or(
-                cv2.inRange(hsv, (0, 120, 120), (10, 255, 255)),
-                cv2.inRange(hsv, (170, 120, 120), (180, 255, 255))
-            )
-            mask_orange = cv2.inRange(hsv, (11, 140, 140), (22, 255, 255))
-            mask_yellow = cv2.inRange(hsv, (23, 100, 100), (35, 255, 255))
-            mask_cyan = cv2.inRange(hsv, (85, 100, 100), (105, 255, 255))
-
-            c_purple = cv2.countNonZero(mask_purple)
-            c_green = cv2.countNonZero(mask_green)
-            c_red = cv2.countNonZero(mask_red)
-            c_yellow = cv2.countNonZero(mask_yellow)
-            c_orange = cv2.countNonZero(mask_orange)
-            c_cyan = cv2.countNonZero(mask_cyan)
-
-            current_wep = None
-            if c_purple > 200 and c_purple > c_red:
-                current_wep = "Plasma Gun"
-            elif c_green > 200 and c_green > c_red:
-                current_wep = "Railgun"
-            elif c_yellow > 200 and c_yellow > c_red:
-                current_wep = "Lightning Gun"
-            elif c_cyan > 200 and has_humiliation:
-                current_wep = "Gauntlet"
-            elif c_orange > 200 and c_orange > c_red:
-                current_wep = "Shotgun"
-            elif c_red > 200:
-                current_wep = "Rocket Launcher"
-
-            # 1. Authoritative Frag Announcement ('You fragged <Player>.') in center-upper screen
-            frag_roi = frame[int(h * 0.12):int(h * 0.35), int(w * 0.20):int(w * 0.80)]
-            res_f, _ = engine(frag_roi)
-            frame_frag_found = False
-            for it in res_f or []:
-                t = it[1].strip()
-                if re.search(r'fragged\s+by|following|you\s*died|you\s*were\s*fragged', t, re.I):
-                    player_died = True
-                if re.search(r'excellent', t, re.I) or re.search(r'two\s+frags', t, re.I):
-                    has_excellent_medal = True
-                if re.search(r'match\s*summary', t, re.I) or re.search(r'roundlimit', t, re.I) or re.search(r'wins\s+by\s+a\s+score', t, re.I) or re.search(r'wins\s+the\s+round', t, re.I):
-                    is_game_ending = True
-                m = re.search(r'(?:you\s*)?fragged\s+([A-Za-z0-9_\u4e00-\u9fff™\.\-\^ ]+?)(?:\.|$)', t, re.I)
-                if m:
-                    cn = clean_player_name(m.group(1).strip(), server_players)
-                    if cn:
-                        frag_victims[cn] += 20
-                        frame_frag_found = True
-
-            # 2. Top-right scoreboard roster check for newly dead enemies (<Player> DEAD)
-            roster_roi = frame[0:int(h * 0.12), int(w * 0.75):w]
-            res_rost, _ = engine(roster_roi)
-            rost_texts = [it[1].strip() for it in (res_rost or [])]
-            for idx, r_txt in enumerate(rost_texts):
-                if re.search(r'\bdead\b', r_txt, re.I):
-                    candidate = re.sub(r'\bdead\b', '', r_txt, flags=re.I).strip()
-                    if not candidate and idx > 0:
-                        candidate = rost_texts[idx - 1]
-                    cn = clean_player_name(candidate, server_players)
-                    if cn:
-                        roster_victims[cn] += 20
-                        frame_frag_found = True
-
-            # 3. Killfeed in top-left ('<Player> [weapon icon] <Victim>')
-            kf_roi = frame[int(h * 0.01):int(h * 0.15), int(w * 0.15):int(w * 0.45)]
-            res_kf, _ = engine(kf_roi)
-            kf_all_text = " ".join([it[1].strip() for it in (res_kf or [])])
-            p_tok = re.sub(r"[^a-z0-9]", "", player_name.lower())
-            if not re.search(r'joined\s+the|disconnected|spectator', kf_all_text, re.I) and (not p_tok or p_tok in re.sub(r"[^a-z0-9]", "", kf_all_text.lower())):
-                for it in res_kf or []:
-                    t = it[1].strip()
-                    if re.search(r'fragged\s+by|following', t, re.I):
-                        player_died = True
-                    if re.search(r'telefrag', t, re.I):
-                        is_telefrag = True
-                    cn = clean_player_name(t, server_players)
-                    if cn:
-                        killfeed_victims[cn] += 10
-                        frame_frag_found = True
-
-            if frame_frag_found and current_wep:
-                frag_weapons[current_wep] += 100
-
-            # 3. Quake Live Medals at top-center (Midair wreath)
-            # Note: Medal detection strictly requires verified OCR text to prevent false positives from loose HSV masks
-            award_roi = frame[int(h * 0.05):int(h * 0.22), int(w * 0.40):int(w * 0.60)]
-            hsv_award = cv2.cvtColor(award_roi, cv2.COLOR_BGR2HSV)
-            mask_wreath = cv2.inRange(hsv_award, (40, 100, 100), (85, 255, 255))
-            mask_wings = cv2.inRange(hsv_award, (0, 0, 200), (180, 50, 255))
-            if cv2.countNonZero(mask_wreath) > 25 and cv2.countNonZero(mask_wings) > 15:
-                has_air_rocket_medal = True
-
-            # 4. Center combat zone for damage numbers, medals, and target overhead nameplates
-            center_roi = frame[int(h * 0.25):int(h * 0.75), int(w * 0.25):int(w * 0.75)]
-            res_c, _ = engine(center_roi)
-
-            frame_damage = False
-            for it in res_c or []:
-                t = it[1].strip()
-                if re.search(r'fragged\s+by|following|you\s*died', t, re.I):
-                    player_died = True
-                if re.search(r'humiliation', t, re.I):
-                    has_humiliation = True
-                if re.search(r'telefrag', t, re.I):
-                    is_telefrag = True
-                if re.search(r'match\s*summary', t, re.I) or re.search(r'roundlimit', t, re.I) or re.search(r'wins\s+by\s+a\s+score', t, re.I) or re.search(r'wins\s+the\s+round', t, re.I):
-                    is_game_ending = True
-                if t.isdigit() and int(t) in range(15, 120):
-                    frame_damage = True
-                    if t == "80":
-                        rail_hit_count += 1
-                elif "80" in t:
-                    frame_damage = True
-                    rail_hit_count += 1
-                    if len(t) >= 4:
-                        has_double_rail = True
-                else:
-                    cn = clean_player_name(t, server_players)
-                    if cn:
-                        combat_names[cn] += 5 if pct >= 0.60 else 2
-
-            if current_wep and not player_died:
-                pts = 1
-                if pct >= 0.60:
-                    pts += 3
-                if frame_damage:
-                    pts += 10
-                weapon_scores[current_wep] += pts
-
+    engine = get_ocr_engine()
+    cap = cv2.VideoCapture(video_path)
+    fps = cap.get(cv2.CAP_PROP_FPS) or 60.0
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    if total_frames <= 0:
         cap.release()
+        return {"duration": 0.0, "fps": 60.0, "w": 2560, "h": 1440}
 
-        # Multi-victim detection (captures both players in two-frag clips):
+    dur = total_frames / fps
+    limit_time = min(dur, float(max_duration)) if max_duration else dur
+    limit_frames = min(total_frames, int(round(limit_time * fps)))
+    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+
+    step_fast = max(1, int(round(fps * 0.12)))
+    ocr_every = max(1, int(round(0.40 / (step_fast / fps))))  # ~0.36-0.40s
+    bot_every = ocr_every * 3
+
+    weapon_timeline = []       # (t, wep_name)
+    medal_detections = []      # (t, medal_key, score)
+    visual_activity = []       # (t, vis_score, cx, cy)
+    frag_banner_events = []    # (t, victim, raw_text, is_preclip)
+    killfeed_events = []       # (t, victim, weapon, is_pov_kill, is_pov_death, attacker, telefrag)
+    damage_events = []         # (t, dmg_val, cx, cy)
+    combat_names = Counter()
+    death_events = []          # (t, txt, source)
+    win_events = []            # (t, txt)
+    respawn_events = []        # (t, txt)
+    roster_names = set()
+    known_server_players = list(server_players)
+    ocr_flags = {
+        "has_excellent": False,
+        "has_impressive": False,
+        "has_humiliation": False,
+        "has_telefrag": False,
+        "has_midair_text": False,
+    }
+
+    last_medal_keys = set()
+    active_banner_victims = []
+    preclip_medals = set()
+    preclip_kf_victims = []
+    frame_idx = 0
+    step_count = 0
+
+    while frame_idx < limit_frames:
+        ret, frame = cap.read()
+        if not ret:
+            break
+        if frame_idx % step_fast == 0:
+            t = frame_idx / fps
+
+            # 1. Fast visual & medal checks every 0.12s (<3ms total)
+            m_hits = _detect_award_medals(frame)
+            cur_m_keys = {m[0] for m in m_hits}
+            new_medal = bool(cur_m_keys - last_medal_keys)
+            last_medal_keys = cur_m_keys
+            if t <= 0.15:
+                preclip_medals.update(cur_m_keys)
+            else:
+                preclip_medals &= cur_m_keys
+            for mk, ms in m_hits:
+                if mk in preclip_medals:
+                    continue
+                medal_detections.append((t, mk, ms))
+
+            # Center visual flash/enemy centroid (explosions, rail beams, bright target models)
+            c_patch = frame[int(h * 0.25):int(h * 0.75), int(w * 0.25):int(w * 0.75)]
+            hsv_c = cv2.cvtColor(c_patch, cv2.COLOR_BGR2HSV)
+            flash_mask = ((hsv_c[:, :, 1] > 110) & (hsv_c[:, :, 2] > 155)).astype(np.uint8)
+            vis_px = int(cv2.countNonZero(flash_mask))
+            vcx, vcy = w // 2, int(h * 0.48)
+            if vis_px > 120:
+                ys, xs = np.nonzero(flash_mask)
+                vcx = int(np.mean(xs)) + int(w * 0.25)
+                vcy = int(np.mean(ys)) + int(h * 0.25)
+            visual_activity.append((t, vis_px, vcx, vcy))
+
+            run_ocr = (step_count % ocr_every == 0) or new_medal or (frame_idx == 0)
+            if run_ocr:
+                wep_bc = _detect_active_weapon_bc(frame)
+                if wep_bc:
+                    weapon_timeline.append((t, wep_bc))
+
+                # 2. Authoritative Frag / Win / Respawn / Death zone (group split horizontal boxes per row!)
+                frag_roi = frame[int(h * 0.13):int(h * 0.36), int(w * 0.18):int(w * 0.82)]
+                res_f, _ = engine(frag_roi)
+                frag_lines = []
+                f_ytol = max(14.0, h * 0.018)
+                for box, txt, _ in sorted(res_f or [], key=lambda it: (min(p[1] for p in it[0]), min(p[0] for p in it[0]))):
+                    tc = txt.strip()
+                    if not tc:
+                        continue
+                    ym = (min(p[1] for p in box) + max(p[1] for p in box)) * 0.5
+                    xm = min(p[0] for p in box)
+                    placed_f = False
+                    for fl in frag_lines:
+                        if abs(fl["y"] - ym) <= f_ytol:
+                            fl["items"].append((xm, tc))
+                            placed_f = True
+                            break
+                    if not placed_f:
+                        frag_lines.append({"y": ym, "items": [(xm, tc)]})
+                joined_frag_texts = [
+                    " ".join(t_part for _, t_part in sorted(fl["items"], key=lambda x: x[0])).strip()
+                    for fl in frag_lines
+                ]
+                frame_banner_victims = []
+                is_scoreboard_frame = False
+                sb_re = r'\b(scoreboard|match\s*in\s*progress|match\s*summary|score\s*k/?d|dmg\s*weap|player\s*stats|most\s*damage|most\s*accurate|voting\s*ends|vote\s*for\s*next)\b'
+                for tc in joined_frag_texts:
+                    if re.search(sb_re, tc, re.I):
+                        is_scoreboard_frame = True
+                    if re.search(r'(?:red|blue)?\s*wins\s+.*round|roundlimit\s+hit|match\s*summary|wins\s+by\s+a\s+score', tc, re.I):
+                        win_events.append((t, tc))
+                    if re.search(r'round\s*begins\s+in|round\s*starts\s+in|begins\s+in|spectators:', tc, re.I):
+                        respawn_events.append((t, tc))
+                    if re.search(r'excellent|two\s+frags', tc, re.I):
+                        ocr_flags["has_excellent"] = True
+                    if re.search(r'\bimpressive\b', tc, re.I):
+                        ocr_flags["has_impressive"] = True
+                    if re.search(r'\bhumiliation\b', tc, re.I):
+                        ocr_flags["has_humiliation"] = True
+                    if re.search(r'\btelefrag\b', tc, re.I):
+                        ocr_flags["has_telefrag"] = True
+                    if re.search(r'\bmidair\b', tc, re.I):
+                        ocr_flags["has_midair_text"] = True
+                    if re.search(r'fragged\s+by|\bfollowing\s+|you\s*were\s*fragged|you\s*died', tc, re.I):
+                        death_events.append((t, tc, "scoreboard_peek" if is_scoreboard_frame else "center_banner"))
+                    # Require 'You fragged <Victim>' (never match 'Fragged by'!)
+                    if not re.search(r'fragged\s+by', tc, re.I):
+                        m_fr = re.search(r'you\s*fragged\s+([A-Za-z0-9_\u4e00-\u9fff™\.\-\^ ]+?)(?:\.|$)', tc, re.I)
+                        if m_fr:
+                            raw_v = m_fr.group(1).strip()
+                            cn = clean_player_name(raw_v, known_server_players, player_name=player_name)
+                            is_pre = (t <= 0.15)
+                            if cn:
+                                frag_banner_events.append((t, cn, tc, is_pre))
+                                frame_banner_victims.append(cn)
+                            elif raw_v:
+                                frag_banner_events.append((t, "", tc, is_pre))
+                active_banner_victims = frame_banner_victims
+
+                # 3. Center combat zone (detect scoreboard tables BEFORE parsing damage numbers or killfeed!)
+                center_roi = frame[int(h * 0.22):int(h * 0.76), int(w * 0.22):int(w * 0.78)]
+                res_c, _ = engine(center_roi)
+                c_digits = []
+                for box, txt, _ in (res_c or []):
+                    tc = txt.strip()
+                    if not tc:
+                        continue
+                    if re.search(sb_re, tc, re.I):
+                        is_scoreboard_frame = True
+                    if tc.isdigit() and 15 <= int(tc) <= 200:
+                        bx = int((min(p[0] for p in box) + max(p[0] for p in box)) * 0.5) + int(w * 0.22)
+                        by = int((min(p[1] for p in box) + max(p[1] for p in box)) * 0.5) + int(h * 0.22)
+                        c_digits.append((int(tc), bx, by))
+                # Scoreboard tables contain >= 4 tabular numeric columns; skip damage numbers on scoreboard frames!
+                if len(c_digits) >= 4:
+                    is_scoreboard_frame = True
+
+                # Check top summary banner when scoreboard is visible (catches 'Blue Team WINS by a score of 10 to 3')
+                if is_scoreboard_frame:
+                    top_sum_roi = frame[int(h * 0.05):int(h * 0.14), int(w * 0.28):int(w * 0.75)]
+                    res_ts, _ = engine(top_sum_roi)
+                    for _, tstxt, _ in (res_ts or []):
+                        if re.search(r'wins\s+by\s+a\s+score|match\s*summary|roundlimit\s+hit|wins\s+the\s+round', tstxt, re.I):
+                            win_events.append((t, tstxt.strip()))
+
+                for box, txt, _ in (res_c or []):
+                    tc = txt.strip()
+                    if not tc:
+                        continue
+                    if re.search(r'fragged\s+by|\bfollowing\s+|you\s*died|you\s*were\s*fragged', tc, re.I):
+                        death_events.append((t, tc, "scoreboard_peek" if is_scoreboard_frame else "center"))
+                    if re.search(r'\bhumiliation\b', tc, re.I):
+                        ocr_flags["has_humiliation"] = True
+                    if re.search(r'\btelefrag\b', tc, re.I):
+                        ocr_flags["has_telefrag"] = True
+                    if re.search(r'wins\s+the\s+round|roundlimit\s+hit|match\s*summary|wins\s+by\s+a\s+score', tc, re.I):
+                        win_events.append((t, tc))
+                    if re.search(r'round\s*begins\s+in|round\s*starts\s+in|begins\s+in|spectators:', tc, re.I):
+                        respawn_events.append((t, tc))
+                    if not is_scoreboard_frame and not (tc.isdigit() and 15 <= int(tc) <= 200):
+                        cn = clean_player_name(tc, list(roster_names), player_name=player_name)
+                        if cn:
+                            combat_names[cn] += 4 if t >= limit_time * 0.5 else 2
+
+                if not is_scoreboard_frame:
+                    for val, bx, by in c_digits:
+                        damage_events.append((t, val, bx, by))
+
+                # 4. Row-parsed top-left killfeed (sits above normal Tab scoreboard; only skip if Match Summary banner covers top)
+                is_match_summary = any(re.search(r'match\s*summary|wins\s+by\s+a\s+score', x, re.I) for x in joined_frag_texts)
+                if not is_match_summary:
+                    kf_rows = _parse_killfeed_rows(frame, player_name, known_server_players, active_frag_victims=active_banner_victims, engine=engine)
+                    for kr in kf_rows:
+                        if kr["telefrag"] and kr["is_pov_kill"]:
+                            ocr_flags["has_telefrag"] = True
+                        if t <= 0.15 and kr["is_pov_kill"] and kr["victim"]:
+                            preclip_kf_victims.append(kr["victim"])
+                        if kr["is_pov_kill"] or kr["is_pov_death"]:
+                            killfeed_events.append((t, kr["victim"], kr["weapon"], kr["is_pov_kill"], kr["is_pov_death"], kr["attacker"], kr["telefrag"]))
+                        if kr["is_pov_death"] and kr["attacker"]:
+                            death_events.append((t, f"Killfeed death by {kr['attacker']}", "killfeed"))
+
+                # 5. Periodic roster name collection & FFA bottom death check
+                if step_count % bot_every == 0 or is_scoreboard_frame:
+                    rost_roi = frame[0:int(h * 0.12), int(w * 0.75):w]
+                    res_r, _ = engine(rost_roi)
+                    for _, rtxt, _ in (res_r or []):
+                        rc = clean_player_name(re.sub(r'\bdead\b', '', rtxt, flags=re.I), None, player_name=player_name)
+                        if rc and len(rc) >= 2:
+                            roster_names.add(rc)
+
+                    bot_roi = frame[int(h * 0.86):int(h * 0.98), int(w * 0.12):int(w * 0.50)]
+                    res_b, _ = engine(bot_roi)
+                    for _, btxt, _ in (res_b or []):
+                        if re.search(r'fragged\s+by|you\s*were\s*fragged', btxt, re.I):
+                            death_events.append((t, btxt.strip(), "scoreboard_footer"))
+
+            step_count += 1
+        frame_idx += 1
+
+    cap.release()
+    audio_env = _extract_audio_envelope(video_path, bin_sec=0.05)
+
+    # Deduplicate frag banner events into discrete frag onsets (track last_t so continuous 3s banners stay 1 frag!)
+    preclip_victims = [v for (t, v, _, is_pre) in frag_banner_events if is_pre and v]
+    frag_onsets = []
+    for t, v, raw_tc, is_pre in frag_banner_events:
+        if is_pre:
+            continue
+        if v and any(_names_similar(v, pv) for pv in preclip_victims) and t < 2.8:
+            continue
+        merged_banner = False
+        for fo in frag_onsets:
+            if fo["source"] == "banner" and (t - fo.get("last_t", fo["t"])) <= 1.1:
+                if (not fo["victim"] and not v) or (fo["victim"] and v and _names_similar(fo["victim"], v)):
+                    fo["victim"] = _pick_better_name(fo["victim"], v, known_server_players)
+                    fo["last_t"] = t
+                    merged_banner = True
+                    break
+        if not merged_banner:
+            frag_onsets.append({"t": t, "last_t": t, "victim": v, "weapon": None, "source": "banner"})
+
+    # Merge killfeed POV kill onsets using fuzzy victim matching (filtering out pre-clip fading rows)
+    kf_onsets_seen = []
+    for t, vic, wep, is_kill, is_death, att, is_tf in killfeed_events:
+        if not is_kill or t <= 0.15:
+            continue
+        if vic and any(_names_similar(vic, pv) for pv in (preclip_victims + preclip_kf_victims)) and t < 4.5:
+            continue
+        matched_banner = False
+        for fo in frag_onsets:
+            if abs(fo["t"] - t) <= 2.2:
+                if (not fo["victim"] and not vic) or (not fo["victim"] and vic) or (fo["victim"] and not vic) or (fo["victim"] and vic and _names_similar(fo["victim"], vic)):
+                    # Prefer clear 'banner' victim spelling unless known_server_players resolves one
+                    if fo["source"] == "banner" and fo["victim"] and fo["victim"] not in known_server_players and vic not in known_server_players:
+                        pass
+                    else:
+                        fo["victim"] = _pick_better_name(fo["victim"], vic, known_server_players)
+                    if is_tf:
+                        fo["weapon"] = "Telefrag"
+                    elif wep and not fo["weapon"]:
+                        fo["weapon"] = wep
+                    fo["t"] = min(fo["t"], t)
+                    matched_banner = True
+                    break
+        if matched_banner:
+            continue
+
+        # Check against previously added killfeed-only onsets (track last_t for ~4s killfeed fadeout)
+        merged_kf = False
+        for ko in kf_onsets_seen:
+            if (t - ko.get("last_t", ko["t"])) <= 1.2 and ((not ko["victim"] and not vic) or (ko["victim"] and vic and _names_similar(ko["victim"], vic))):
+                ko["victim"] = _pick_better_name(ko["victim"], vic, known_server_players)
+                ko["last_t"] = t
+                if wep and not ko["weapon"]:
+                    ko["weapon"] = wep
+                merged_kf = True
+                break
+        if not merged_kf and t >= 0.30:
+            new_fo = {"t": t, "last_t": t, "victim": vic, "weapon": "Telefrag" if is_tf else wep, "source": "killfeed"}
+            frag_onsets.append(new_fo)
+            kf_onsets_seen.append(new_fo)
+
+    frag_onsets.sort(key=lambda fo: fo["t"])
+
+    # Fallback: if NO fresh frags occurred at all, use pre-clip banner if present
+    if not frag_onsets and frag_banner_events:
+        for t, v, _, _ in frag_banner_events:
+            if v:
+                frag_onsets.append({"t": t, "victim": v, "weapon": None, "source": "preclip"})
+                break
+
+    # Deduplicate medal onsets
+    medal_onsets = []
+    last_m_seen = {}
+    for t, mk, ms in medal_detections:
+        if t - last_m_seen.get(mk, -99.0) > 2.5:
+            medal_onsets.append((t, mk, ms))
+        last_m_seen[mk] = t
+
+    # Deduplicate damage hits: Railgun 80 hits have 1.5s fire cooldown, other hits >= 0.75s
+    dedup_damages = []
+    last_dmg_by_val = {}
+    for t, val, bx, by in damage_events:
+        min_gap = 1.25 if val == 80 else 0.75
+        prev_t = last_dmg_by_val.get(val, -99.0)
+        if t - prev_t >= min_gap:
+            dedup_damages.append((t, val, bx, by))
+            last_dmg_by_val[val] = t
+
+    timeline = {
+        "duration": dur,
+        "limit_time": limit_time,
+        "fps": fps,
+        "w": w,
+        "h": h,
+        "player_name": player_name,
+        "server_players": list(roster_names),
+        "weapon_timeline": weapon_timeline,
+        "medal_onsets": medal_onsets,
+        "medal_detections": medal_detections,
+        "visual_activity": visual_activity,
+        "frag_onsets": frag_onsets,
+        "frag_banner_events": frag_banner_events,
+        "killfeed_events": killfeed_events,
+        "damage_events": dedup_damages,
+        "raw_damage_events": damage_events,
+        "combat_names": combat_names,
+        "death_events": death_events,
+        "win_events": win_events,
+        "respawn_events": respawn_events,
+        "ocr_flags": ocr_flags,
+        "audio_env": audio_env,
+    }
+    _TIMELINE_CACHE[sig] = timeline
+    return timeline
+
+def analyze_video_gameplay(video_path: str, player_name: str = None, max_duration: float = None) -> dict:
+    """
+    Analyzes the clip situation using the unified timeline analyzer to accurately
+    identify enemy victims, weapons used, earned medals, and special feats.
+    Never hallucinates medals or invents enemies from bystander HUD rosters.
+    """
+    result = {"enemy": "", "weapon": "Railgun", "feat": ""}
+    try:
+        if not player_name:
+            player_name = load_config().get("player_name", "Player")
+        tl = analyze_video_timeline(video_path, player_name=player_name, max_duration=max_duration)
+        if tl.get("duration", 0.0) <= 0:
+            return result
+
+        limit_time = tl["limit_time"]
+        frag_onsets = tl["frag_onsets"]
+        medal_onsets = tl["medal_onsets"]
+        weapon_timeline = tl["weapon_timeline"]
+        dedup_damages = tl["damage_events"]
+        death_events = tl["death_events"]
+        win_events = tl["win_events"]
+        ocr_flags = tl["ocr_flags"]
+
+        # Determine if player genuinely died (not just a brief mid-round Tab scoreboard peek!)
+        relevant_death = None
+        for t, txt, src in death_events:
+            if t <= 2.2:
+                continue
+            if any(fo["t"] > t + 1.5 for fo in frag_onsets):
+                continue
+            if any(wt <= t + 0.5 for wt, _ in win_events):
+                continue
+            if src == "scoreboard_peek" and not any(
+                src2 in ("killfeed", "center_banner") and abs(t2 - t) <= 1.5
+                for t2, _, src2 in death_events
+            ):
+                continue
+            if relevant_death is None or t < relevant_death[0]:
+                relevant_death = (t, txt, src)
+        player_died = relevant_death is not None
+        is_game_ending = bool(win_events) and not player_died
+
+        # Fill missing weapon on each frag from active weapon in [t_frag - 0.65, t_frag + 0.15]
+        # (never letting post-frag weapon swaps like Gauntlet override the actual kill weapon!)
+        for fo in frag_onsets:
+            if not fo["weapon"]:
+                tf = fo["t"]
+                near_weps = Counter(
+                    w_name for tw, w_name in weapon_timeline
+                    if (tf - 0.70) <= tw <= (tf + 0.15) and w_name != "Gauntlet"
+                )
+                if near_weps:
+                    fo["weapon"] = near_weps.most_common(1)[0][0]
+                elif ocr_flags.get("has_humiliation"):
+                    fo["weapon"] = "Gauntlet"
+
+        # Build clean enemy list ordered chronologically (deduplicating fuzzy variants)
         top_enemies = []
-        # Tier 1: Players explicitly fragged ('You fragged <Victim>.')
-        for e, _ in frag_victims.most_common(2):
-            if e and e not in top_enemies:
-                top_enemies.append(e)
+        for fo in frag_onsets:
+            v = fo["victim"]
+            if v and not any(_names_similar(v, ex) for ex in top_enemies):
+                top_enemies.append(v)
+        if len(top_enemies) > 2:
+            top_enemies = top_enemies[-2:]
 
-        # Tier 2: Roster confirmation for eliminated opponents (<Victim> DEAD)
-        if len(top_enemies) < 2 and roster_victims:
-            for e, _ in roster_victims.most_common(2):
-                if e and e not in top_enemies:
-                    top_enemies.append(e)
-                    if len(top_enemies) >= 2:
+        # If player died with no frags, identify the killer as opponent
+        if not top_enemies and player_died:
+            for t, txt, src in death_events:
+                m_k = re.search(r'(?:fragged\s+by|killfeed\s+death\s+by)\s+(.+?)(?:\.|$)', txt, re.I)
+                if m_k:
+                    kn = clean_player_name(m_k.group(1), tl.get("server_players"), player_name=player_name)
+                    if kn:
+                        top_enemies.append(kn)
                         break
 
-        # Tier 3: Killfeed confirmation for additional victims
-        if len(top_enemies) < 2 and killfeed_victims:
-            for e, _ in killfeed_victims.most_common(2):
-                if e and e not in top_enemies:
-                    top_enemies.append(e)
-                    if len(top_enemies) >= 2:
-                        break
-
-        # Tier 4: In-combat crosshair nameplate during sustained combat/damage (single duel opponent if no frag confirmed)
-        if not top_enemies and combat_names:
-            for e, score in combat_names.most_common(5):
-                if e and score >= 3:
+        # Last-resort Tier 4: sustained combat nameplate only when neither frag nor death occurred
+        if not top_enemies and not frag_onsets and tl["combat_names"]:
+            for e, score in tl["combat_names"].most_common(5):
+                if e and score >= 6:
                     top_enemies.append(e)
                     break
 
-        if frag_weapons:
-            wep = frag_weapons.most_common(1)[0][0]
-        elif weapon_scores:
-            wep = weapon_scores.most_common(1)[0][0]
+        # Primary weapon determination
+        kill_weps = [fo["weapon"] for fo in frag_onsets if fo["weapon"]]
+        if kill_weps:
+            wep = Counter(kill_weps).most_common(1)[0][0]
+            unique_kill_weps = []
+            for kw in kill_weps:
+                if kw not in unique_kill_weps:
+                    unique_kill_weps.append(kw)
+            if len(unique_kill_weps) >= 2:
+                wep = " & ".join(unique_kill_weps[:2])
         else:
-            wep = "Railgun"
+            non_gauntlet = Counter(w_name for tw, w_name in weapon_timeline if w_name != "Gauntlet")
+            if non_gauntlet:
+                wep = non_gauntlet.most_common(1)[0][0]
+            elif ocr_flags.get("has_humiliation"):
+                wep = "Gauntlet"
+            else:
+                wep = "Railgun"
 
-        if player_died:
-            is_game_ending = False
+        # Verified medal set
+        medal_keys = {mk for _, mk, _ in medal_onsets}
+        is_telefrag = ocr_flags["has_telefrag"] or any(fo["weapon"] == "Telefrag" for fo in frag_onsets)
 
-        if rail_hit_count >= 3:
-            has_triple_rail = True
-        elif rail_hit_count >= 2:
-            has_double_rail = True
+        # Mathematical multi-frag confirmation (requires genuinely distinct victims!)
+        fresh_frags = [fo for fo in frag_onsets if fo["source"] != "preclip"]
+        two_frags_in_two_sec = False
+        distinct_fresh = []
+        for fo in fresh_frags:
+            if not any(fo["victim"] and df["victim"] and _names_similar(fo["victim"], df["victim"]) and abs(fo["t"] - df["t"]) <= 2.5 for df in distinct_fresh):
+                distinct_fresh.append(fo)
+        if len(distinct_fresh) >= 2:
+            for i in range(len(distinct_fresh) - 1):
+                if (distinct_fresh[i + 1]["t"] - distinct_fresh[i]["t"]) <= 2.1:
+                    two_frags_in_two_sec = True
+                    break
+
+        # Deduplicated rail hits & direct rocket hits
+        rail_hits = [d for d in dedup_damages if d[1] == 80]
+        direct_100_hits = [d for d in dedup_damages if 98 <= d[1] <= 105]
+        quad_400_hits = [d for d in dedup_damages if d[1] >= 380] if "Grenade" in wep else []
 
         feat = ""
         if is_telefrag:
             wep = "Telefrag"
-            feat = "Round-Ending Telefrag" if (is_game_ending and not player_died) else "Telefrag"
+            feat = "Round-Ending Telefrag" if is_game_ending else "Telefrag"
+        elif "medal_midair" in medal_keys or (ocr_flags["has_midair_text"] and "Rocket" in wep):
+            feat = "Midair Railgun" if wep == "Railgun" else "Air Rocket / Direct"
+        elif ("medal_excellent" in medal_keys or ocr_flags["has_excellent"] or two_frags_in_two_sec) and not player_died:
+            feat = "Two Frags in Two Seconds"
+        elif "medal_headshot" in medal_keys and not player_died:
+            feat = "Headshot Kill"
+        elif "medal_perforated" in medal_keys and not player_died:
+            feat = "Perforated / Collateral"
+        elif "medal_impressive" in medal_keys or ocr_flags["has_impressive"]:
+            feat = "3 Rails in a Row" if len(rail_hits) >= 3 else "Impressive Medal"
+        elif "medal_combokill" in medal_keys and not player_died:
+            feat = "Combo Kill"
+        elif "medal_firstfrag" in medal_keys and not player_died:
+            feat = "First Frag"
+        elif "medal_rampage" in medal_keys and not player_died:
+            feat = "Rampage"
+        elif "medal_revenge" in medal_keys and not player_died:
+            feat = "Revenge Frag"
+        elif ("medal_gauntlet" in medal_keys or ocr_flags["has_humiliation"]) and wep == "Gauntlet":
+            feat = "Humiliation / Gauntlet"
+        elif quad_400_hits:
+            feat = "400 Damage Grenade"
         elif is_game_ending and not player_died:
             feat = "Round-Ending Frag"
-        elif has_excellent_medal and not player_died:
-            feat = "Two Frags in Two Seconds"
-        elif wep == "Rocket Launcher" and has_air_rocket_medal and not player_died:
-            feat = "Air Rocket / Direct"
-        elif wep == "Railgun" and has_triple_rail and not player_died:
+        elif "medal_accuracy" in medal_keys and not player_died:
+            feat = "Accuracy Medal"
+        elif len(distinct_fresh) >= 2 and not player_died:
+            feat = "Double Frag"
+        elif "Rocket" in wep and len(direct_100_hits) >= 2 and not player_died:
+            feat = "2 Direct Rockets"
+        elif wep == "Railgun" and len(rail_hits) >= 3 and not player_died:
             feat = "3 Rails in a Row"
-        elif wep == "Railgun" and has_double_rail and not player_died:
+        elif wep == "Railgun" and len(rail_hits) == 2 and not player_died:
             feat = "Back-to-Back Double Rails"
-        elif wep == "Gauntlet" and has_humiliation:
-            feat = "Humiliation / Gauntlet"
-        elif wep == "Gauntlet" and not has_humiliation:
-            wep = "Railgun"
+        elif player_died and not fresh_frags:
+            feat = "Clutch Duel / Death"
 
         result["enemy"] = " & ".join(top_enemies) if top_enemies else ""
         result["weapon"] = wep
@@ -540,10 +1314,12 @@ def prompt_frag_details(video_path: str, player_name: str = "Player"):
     custom_title = parts[3].strip() if len(parts) > 3 else ""
     return enemy, weapon, special_play, custom_title
 
-def extract_action_thumbnail(video_path: str, output_path: str = None) -> str:
+def extract_action_thumbnail(video_path: str, output_path: str = None, focus_window: tuple = None) -> str:
     """
     Scans video frames to extract an action thumbnail featuring an upclose enemy,
     combat action, damage dealt/produced, and weapon discharge.
+    When focus_window=(t_s, t_e) is provided, strongly biases selection toward
+    the climax action window (while still allowing nearby intense frames).
     """
     if not output_path:
         output_path = f"/tmp/thumb_{int(time.time())}.jpg"
@@ -571,14 +1347,17 @@ def extract_action_thumbnail(video_path: str, output_path: str = None) -> str:
         best_score = -1.0
         best_frame = None
 
-        # Sample every 0.12s across the middle 80% of the clip
         step = max(1, int(fps * 0.12))
-        start_frame = int(fps * 0.8)
-        end_frame = max(start_frame + 1, int(total_frames * 0.95))
+        if focus_window and len(focus_window) >= 2 and focus_window[1] > focus_window[0]:
+            start_frame = max(0, int(fps * max(0.2, focus_window[0] - 0.5)))
+            end_frame = min(total_frames, max(start_frame + 1, int(fps * min(duration, focus_window[1] + 0.8))))
+        else:
+            start_frame = int(fps * 0.8)
+            end_frame = max(start_frame + 1, int(total_frames * 0.95))
 
         for fno in range(start_frame, end_frame, step):
             t = fno / fps
-            cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000)
+            cap.set(cv2.CAP_PROP_POS_FRAMES, fno)
             ret, frame = cap.read()
             if not ret:
                 break
@@ -600,6 +1379,8 @@ def extract_action_thumbnail(video_path: str, output_path: str = None) -> str:
             edge_pixels = int(np.sum(edges > 0))
 
             score = (enemy_pixels * 1.8) + edge_pixels
+            if focus_window and focus_window[0] <= t <= focus_window[1]:
+                score *= 1.35
             if score > best_score:
                 best_score = score
                 best_t = t
@@ -712,13 +1493,13 @@ def detect_recording_chime(video_path: str, dur: float, threshold: float = 1200.
 
 def detect_clip_cut_point(video_path: str, player_name: str = "Player", cutoff_delay: float = 0.5, check_chime: bool = True, check_ocr: bool = True) -> tuple:
     """
-    Analyzes clip using OCR and audio cross-correlation to detect:
+    Analyzes clip using unified OCR timeline and audio cross-correlation to detect:
       1. Steam Keypad + recording notification chime (cuts immediately before the chime)
-      2. Player death (Fragged by, Following, You were fragged, You died)
+      2. Player death (Fragged by, Following, You were fragged, You died, killfeed death, scoreboard footer death)
       3. Round win / completion (wins the round, roundlimit hit, match summary)
       4. Respawn / scoreboard countdown (Round Begins in, Round starts in, Begins in, Spectators)
-    Regardless of whether the player died or survived the round, cuts the ending
-    right before respawn / new round / scoreboard / chime happens to edit out erroneous footage.
+    Guards against brief mid-round Tab scoreboard peeks while the player is still alive.
+    Maintains >= 1.2s aftermath after final action/win/death.
     Returns:
       (should_cut: bool, cut_duration: float, total_duration: float, reason: str)
     """
@@ -728,13 +1509,12 @@ def detect_clip_cut_point(video_path: str, player_name: str = "Player", cutoff_d
         cap = cv2.VideoCapture(video_path)
         fps = cap.get(cv2.CAP_PROP_FPS) or 60.0
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        cap.release()
         if total_frames <= 0:
-            cap.release()
             return False, 0.0, 0.0, "Could not open clip"
 
         dur = total_frames / fps
         if dur < 2.5:
-            cap.release()
             return False, dur, dur, "Clip very short"
 
         death_events = []
@@ -743,32 +1523,11 @@ def detect_clip_cut_point(video_path: str, player_name: str = "Player", cutoff_d
         respawn_events = []
 
         if check_ocr:
-            from rapidocr_onnxruntime import RapidOCR
-            engine = RapidOCR()
-            step_frames = max(1, int(fps * 0.4))
-
-            for fno in range(0, total_frames, step_frames):
-                t = fno / fps
-                cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000)
-                ret, frame = cap.read()
-                if not ret:
-                    break
-                h, w, _ = frame.shape
-
-                roi = frame[int(h * 0.05):int(h * 0.50), int(w * 0.15):int(w * 0.85)]
-                res, _ = engine(roi)
-                for _, txt, _ in (res or []):
-                    tc = txt.strip()
-                    if re.search(r'fragged\s+by', tc, re.I) or re.search(r'\bfollowing\s+', tc, re.I) or re.search(r'you\s*were\s*fragged', tc, re.I) or re.search(r'you\s*died', tc, re.I):
-                        death_events.append((t, tc))
-                    elif re.search(r'you\s*fragged', tc, re.I):
-                        frag_events.append((t, tc))
-                    elif re.search(r'wins\s+the\s+round', tc, re.I) or re.search(r'roundlimit\s+hit', tc, re.I) or re.search(r'match\s+summary', tc, re.I):
-                        win_events.append((t, tc))
-                    elif re.search(r'round\s*begins\s+in', tc, re.I) or re.search(r'round\s*starts\s+in', tc, re.I) or re.search(r'begins\s+in', tc, re.I) or re.search(r'spectators:', tc, re.I):
-                        respawn_events.append((t, tc))
-
-        cap.release()
+            tl = analyze_video_timeline(video_path, player_name=player_name)
+            death_events = [(t, txt, src) for (t, txt, src) in tl.get("death_events", [])]
+            frag_events = [(fo["t"], fo["victim"] or "frag") for fo in tl.get("frag_onsets", []) if fo.get("source") != "preclip"]
+            win_events = list(tl.get("win_events", []))
+            respawn_events = list(tl.get("respawn_events", []))
 
         # Determine the initial countdown / warmup phase at the start of the clip
         initial_countdown_end = 0.0
@@ -790,17 +1549,23 @@ def detect_clip_cut_point(video_path: str, player_name: str = "Player", cutoff_d
             if relevant_win is None or t < relevant_win[0]:
                 relevant_win = (t, txt)
 
-        # Filter deaths: ignore stale deaths from earlier round or warmup
-        # Any death before t <= 2.5s is stale text left over from before the clip or pre-round.
-        # Also, if there is a round win event later, any death before that win was not the final action.
+        # Filter deaths: ignore stale pre-round deaths & brief Tab scoreboard peeks while alive
         relevant_death = None
-        for (t, txt) in death_events:
+        for (t, txt, src) in death_events:
             if t <= max(2.5, initial_countdown_end + 1.0):
                 continue
-            if any(tf > t + 2.0 for (tf, _) in frag_events):
+            if any(tf > t + 1.5 for (tf, _) in frag_events):
+                continue
+            if relevant_win and t >= relevant_win[0] - 0.5:
                 continue
             if relevant_win and t < relevant_win[0]:
                 continue
+            if src == "scoreboard_peek":
+                # Only treat a scoreboard 'Fragged by' as death if confirmed by killfeed/Following or sustained through end of clip
+                sustained_end = any(t2 >= dur - 2.0 for t2, _, _ in death_events if t2 >= t)
+                confirmed = any(src2 in ("killfeed", "center_banner") and abs(t2 - t) <= 1.5 for t2, _, src2 in death_events)
+                if not confirmed and not sustained_end:
+                    continue
             if relevant_death is None or t < relevant_death[0]:
                 relevant_death = (t, txt)
 
@@ -828,20 +1593,19 @@ def detect_clip_cut_point(video_path: str, player_name: str = "Player", cutoff_d
         effective_delay = max(1.2, float(cutoff_delay))
 
         if relevant_win:
-            # Show the win and victory banner / chat reactions, keeping at least 3.5-4.0s after the win
             w_cut = max(2.5, min(dur, round(relevant_win[0] + max(3.5, effective_delay + 2.0), 2)))
             if first_respawn and first_respawn[0] > relevant_win[0]:
                 r_cut = max(2.5, min(dur, round(max(first_respawn[0] - 0.2, relevant_win[0] + effective_delay), 2)))
                 cut_t = min(w_cut, r_cut)
                 reason = f"Round win: {relevant_win[1]}"
                 should_cut = True
-            else:
+            elif w_cut < dur - 0.15:
                 cut_t = w_cut
                 reason = f"Round win: {relevant_win[1]}"
                 should_cut = True
         elif relevant_death:
             d_cut = max(2.5, min(dur, round(relevant_death[0] + effective_delay, 2)))
-            if d_cut < cut_t:
+            if d_cut < cut_t - 0.15:
                 cut_t = d_cut
                 reason = f"Player death: {relevant_death[1]}"
                 should_cut = True
@@ -1111,9 +1875,8 @@ def generate_chat_subtitles(video_path: str, max_duration: float = None, player_
     """
     try:
         import cv2
-        from rapidocr_onnxruntime import RapidOCR
 
-        engine = RapidOCR()
+        engine = get_ocr_engine()
         cap = cv2.VideoCapture(video_path)
         fps = cap.get(cv2.CAP_PROP_FPS) or 60.0
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
@@ -1288,12 +2051,47 @@ def get_action_excitement_metadata(weapon: str = "", feat: str = "", title: str 
         vo = "sound/vo/midair1.ogg"
         emojis = ["🚀", "🎯", "💥"]
         banner_main = "MIDAIR PREDICTION!"
-        banner_sub = "AIR DIRECT HIT"
+        banner_sub = "MIDAIR RAIL FLICK" if "rail" in w else "AIR DIRECT HIT"
+    elif "headshot" in f or "headshot" in t:
+        vo = "sound/vo/headshot.ogg"
+        emojis = ["🎯", "💀", "🤯"]
+        banner_main = "HEADSHOT KILL!"
+        banner_sub = "PINPOINT PRECISION"
+    elif "perforated" in f or "perforated" in t or "collateral" in f or "double rail" in f:
+        vo = "sound/vo/perforated.ogg"
+        emojis = ["🎯", "💥", "⚡"]
+        banner_main = "PERFORATED!"
+        banner_sub = "COLLATERAL RAILGUN HIT"
     elif "impressive" in f or "impressive" in t or "3 rails" in t or "consecutive rails" in f:
         vo = "sound/vo/impressive1.ogg"
         emojis = ["⚡", "🎯", "💀"]
         banner_main = "IMPRESSIVE ACCURACY!"
         banner_sub = "PINPOINT RAILGUN HIT"
+    elif "first frag" in f or "first frag" in t:
+        vo = "sound/vo/first_frag.ogg"
+        emojis = ["⚡", "💀", "🔥"]
+        banner_main = "FIRST FRAG!"
+        banner_sub = "INSTANT OPENING ELIMINATION"
+    elif "combo kill" in f or "combo kill" in t:
+        vo = "sound/vo/combokill1.ogg"
+        emojis = ["💥", "⚡", "🔥"]
+        banner_main = "COMBO KILL!"
+        banner_sub = "MULTI-WEAPON EXECUTION"
+    elif "rampage" in f or "rampage" in t:
+        vo = "sound/vo/rampage1.ogg"
+        emojis = ["🔥", "💀", "⚡"]
+        banner_main = "RAMPAGE!"
+        banner_sub = "UNSTOPPABLE FRAG STREAK"
+    elif "revenge" in f or "revenge" in t:
+        vo = "sound/vo/revenge1.ogg"
+        emojis = ["💀", "🔥", "⚡"]
+        banner_main = "REVENGE FRAG!"
+        banner_sub = "PAYBACK DELIVERED"
+    elif "accuracy" in f or "accuracy" in t:
+        vo = "sound/vo/accuracy.ogg"
+        emojis = ["🎯", "⚡", "🔥"]
+        banner_main = "ACCURACY MEDAL!"
+        banner_sub = "SURGICAL PRECISION"
     elif "telefrag" in f or "telefrag" in t or "telefrag" in w:
         vo = "sound/vo/holy_shit.ogg"
         emojis = ["🌀", "💀", "🤯"]
@@ -1309,6 +2107,11 @@ def get_action_excitement_metadata(weapon: str = "", feat: str = "", title: str 
         emojis = ["💀", "⚡", "🔥"]
         banner_main = "EXCELLENT MEDAL!"
         banner_sub = "TWO FAST FRAGS"
+    elif "double frag" in f or "double frag" in t:
+        vo = "sound/vo/2_frags.ogg"
+        emojis = ["💀", "⚡", "🔥"]
+        banner_main = "DOUBLE FRAG!"
+        banner_sub = "TWO ELIMINATIONS"
     elif "two direct rockets" in t or "2 direct rockets" in t or "rockets to the face" in t or "two direct rockets" in f or "2 direct rockets" in f or "rockets to the face" in f:
         vo = "sound/vo/holy_shit.ogg"
         emojis = ["🚀", "💥", "💀"]
@@ -1319,6 +2122,21 @@ def get_action_excitement_metadata(weapon: str = "", feat: str = "", title: str 
         emojis = ["🟣", "⚡", "💀"]
         banner_main = "MELTED BY PLASMA GUN!"
         banner_sub = "HUNTED DOWN AFTER RUNNING AWAY" if ("run" in t or "run" in f or "hunt" in t) else "PLASMA FINISH"
+    elif "shotgun" in w:
+        vo = "sound/vo/holy_shit.ogg"
+        emojis = ["💥", "💀", "🔥"]
+        banner_main = "POINT-BLANK SHOTGUN!"
+        banner_sub = "CLEAN BUCKSHOT FINISH"
+    elif "lightning" in w:
+        vo = "sound/vo/holy_shit.ogg"
+        emojis = ["⚡", "🔥", "💀"]
+        banner_main = "LIGHTNING MELTDOWN!"
+        banner_sub = "LASER SHAFT TRACKING"
+    elif "grenade" in w:
+        vo = "sound/vo/holy_shit.ogg"
+        emojis = ["💣", "💥", "🎯"]
+        banner_main = "DIRECT GRENADE HIT!"
+        banner_sub = "GRENADE LAUNCHER"
     elif "rocket" in w or "rocket" in t:
         vo = "sound/vo/holy_shit.ogg"
         emojis = ["🚀", "💥", "🎯"]
@@ -1329,7 +2147,12 @@ def get_action_excitement_metadata(weapon: str = "", feat: str = "", title: str 
         emojis = ["🌋", "⚡", "💀"]
         banner_main = "KNOCKED INTO LAVA!"
         banner_sub = "ENVIRONMENTAL ELIMINATION"
-    elif "clutch" in t or "clutch" in f or "game-ending" in t or "game-ending" in f:
+    elif "clutch duel" in f:
+        vo = "sound/vo/holy_shit.ogg"
+        emojis = ["💀", "🔥", "⚡"]
+        banner_main = "INTENSE ARENA DUEL!"
+        banner_sub = "CLUTCH COMBAT EXCHANGE"
+    elif "clutch" in t or "clutch" in f or "round-ending" in f or "game-ending" in t or "game-ending" in f:
         vo = "sound/vo/holy_shit.ogg"
         emojis = ["🔥", "🏆", "💀"]
         banner_main = "CLUTCH ROUND WIN!"
@@ -1366,70 +2189,282 @@ def render_emoji_image(char: str, size: int = 220) -> Image.Image:
         print(f"Emoji render error ({char}): {e}")
         return None
 
-def detect_action_climax_window(video_path: str, max_duration: float = None) -> tuple:
+def _refine_impact_moment(video_path: str, t_cand: float, limit_time: float, tl: dict, player_name: str) -> tuple:
+    """
+    Runs a quick targeted 0.05s scan in [t_cand - 0.60, t_cand + 0.25] to pinpoint
+    the exact onset frame of the frag/medal/impact and compute an accurate combat zoom center (cx, cy).
+    """
+    import cv2
+    import numpy as np
+
+    w = tl.get("w", 2560)
+    h = tl.get("h", 1440)
+    fps = tl.get("fps", 60.0)
+    cx, cy = w // 2, int(h * 0.48)
+
+    # Start with best spatial center from timeline damages/visual activity near t_cand
+    dmg_near = [d for d in tl.get("raw_damage_events", []) if (t_cand - 0.55) <= d[0] <= (t_cand + 0.25)]
+    if dmg_near:
+        top_d = max(dmg_near, key=lambda d: d[1])
+        cx, cy = top_d[2], top_d[3]
+    else:
+        vis_near = [v for v in tl.get("visual_activity", []) if (t_cand - 0.40) <= v[0] <= (t_cand + 0.25)]
+        if vis_near:
+            best_v = max(vis_near, key=lambda v: v[1])
+            if best_v[1] > 300:
+                cx, cy = best_v[2], best_v[3]
+
+    win_s = max(0.0, t_cand - 0.60)
+    win_e = min(limit_time, t_cand + 0.25)
+    t_impact = t_cand
+
     try:
-        import cv2
-        from rapidocr_onnxruntime import RapidOCR
-        engine = RapidOCR()
         cap = cv2.VideoCapture(video_path)
-        fps = cap.get(cv2.CAP_PROP_FPS) or 60.0
-        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        if total_frames <= 0:
-            cap.release()
-            return None
-        dur = total_frames / fps
-        limit_time = min(dur, max_duration) if max_duration else dur
-        w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-        h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        f_lo = max(0, int(win_s * fps))
+        f_hi = min(int(limit_time * fps), int(win_e * fps))
+        step = max(1, int(round(fps * 0.05)))
+        cap.set(cv2.CAP_PROP_POS_FRAMES, f_lo)
 
-        scan_start = max(1.0, min(3.0, limit_time * 0.25))
-        scan_end = max(scan_start + 0.5, limit_time - 0.2)
-        step = max(1, int(fps * 0.15))
+        engine = get_ocr_engine()
+        first_banner_t = None
+        first_medal_t = None
+        best_dmg_val = -1
+        best_vis_val = -1
+        vis_peak_t = None
 
-        best_score = 0
-        best_t = scan_start + (scan_end - scan_start) * 0.5
-        best_cx, best_cy = w // 2, int(h * 0.48)
-
-        for fno in range(int(fps * scan_start), int(fps * scan_end), step):
-            t = fno / fps
-            cap.set(cv2.CAP_PROP_POS_FRAMES, fno)
+        fno = f_lo
+        while fno <= f_hi:
             ret, frame = cap.read()
             if not ret:
                 break
-            roi = frame[int(h*0.20):int(h*0.80), int(w*0.25):int(w*0.80)]
-            res, _ = engine(roi)
-            score = 0
-            boxes = []
-            for box, txt, _ in (res or []):
-                tc = txt.strip()
-                if "100" in tc:
-                    score += 50
-                    boxes.append(box)
-                elif tc.isdigit() and int(tc) in range(15, 120):
-                    score += 20
-                    boxes.append(box)
-                elif re.search(r"fragged\b", tc, re.I):
-                    score += 60
-                    boxes.append(box)
+            if (fno - f_lo) % step == 0:
+                t = fno / fps
+                if first_medal_t is None and _detect_award_medals(frame):
+                    first_medal_t = t
 
-            # Check top-right roster for enemy elimination confirmation (<Player> DEAD)
-            roster_roi = frame[0:int(h * 0.12), int(w * 0.75):w]
-            res_r, _ = engine(roster_roi)
-            for box, txt, _ in (res_r or []):
-                if re.search(r'\bdead\b', txt, re.I):
-                    score += 90
-            if score > best_score:
-                best_score = score
-                best_t = t
-                if boxes:
-                    all_pts = [p for b in boxes for p in b]
-                    best_cx = int(min(p[0] for p in all_pts) + max(p[0] for p in all_pts)) // 2 + int(w * 0.25)
-                    best_cy = int(min(p[1] for p in all_pts) + max(p[1] for p in all_pts)) // 2 + int(h * 0.20)
+                # Check frag banner exact onset
+                if first_banner_t is None:
+                    frag_roi = frame[int(h * 0.13):int(h * 0.30), int(w * 0.22):int(w * 0.78)]
+                    res_f, _ = engine(frag_roi)
+                    for _, txt, _ in (res_f or []):
+                        if re.search(r'(?:you\s*)?fragged\s+\S+', txt, re.I):
+                            first_banner_t = t
+                            break
 
+                # Check visual explosion/target intensity & damage coords
+                c_patch = frame[int(h * 0.25):int(h * 0.75), int(w * 0.25):int(w * 0.75)]
+                hsv_c = cv2.cvtColor(c_patch, cv2.COLOR_BGR2HSV)
+                flash_mask = ((hsv_c[:, :, 1] > 120) & (hsv_c[:, :, 2] > 165)).astype(np.uint8)
+                vis_px = int(cv2.countNonZero(flash_mask))
+                if vis_px > best_vis_val:
+                    best_vis_val = vis_px
+                    vis_peak_t = t
+                    if best_dmg_val < 0 and vis_px > 200:
+                        ys, xs = np.nonzero(flash_mask)
+                        cx = int(np.mean(xs)) + int(w * 0.25)
+                        cy = int(np.mean(ys)) + int(h * 0.25)
+
+                # Check damage box coords only on coarse 0.15s steps inside the window
+                if (fno - f_lo) % (step * 3) == 0:
+                    center_roi = frame[int(h * 0.25):int(h * 0.72), int(w * 0.25):int(w * 0.75)]
+                    res_c, _ = engine(center_roi)
+                    for box, txt, _ in (res_c or []):
+                        tc = txt.strip()
+                        if tc.isdigit() and 15 <= int(tc) <= 450:
+                            val = int(tc)
+                            if val >= best_dmg_val:
+                                best_dmg_val = val
+                                cx = int((min(p[0] for p in box) + max(p[0] for p in box)) * 0.5) + int(w * 0.25)
+                                cy = int((min(p[1] for p in box) + max(p[1] for p in box)) * 0.5) + int(h * 0.25)
+
+            fno += 1
         cap.release()
-        t_start = max(0.5, best_t - 0.25)
-        t_end = min(limit_time - 0.1, best_t + 0.75)
-        return t_start, t_end, best_cx, best_cy, best_score
+
+        # Align t_impact to earliest confirmation onset (banner/medal), nudged by audio RMS peak right at impact
+        onset_candidates = [x for x in (first_banner_t, first_medal_t) if x is not None]
+        if onset_candidates:
+            t_impact = min(onset_candidates)
+        elif vis_peak_t is not None and best_vis_val > 800:
+            t_impact = vis_peak_t
+
+        # Audio impact peak within [t_impact - 0.22, t_impact + 0.10] (instantaneous hit/explosion sound)
+        aud = [a for a in tl.get("audio_env", []) if (t_impact - 0.22) <= a[0] <= (t_impact + 0.10)]
+        if aud:
+            peak_a = max(aud, key=lambda a: a[1])
+            avg_rms = sum(a[1] for a in tl["audio_env"]) / max(1, len(tl["audio_env"]))
+            if peak_a[1] > avg_rms * 1.35:
+                t_impact = peak_a[0]
+    except Exception as e:
+        print("Climax refinement notice:", e)
+
+    # Clamp zoom center to sensible combat bounds so crop never drifts onto edges/ceiling
+    cx = max(int(w * 0.28), min(int(w * 0.72), int(cx)))
+    cy = max(int(h * 0.34), min(int(h * 0.64), int(cy)))
+    return t_impact, cx, cy
+
+def detect_action_climax_window(video_path: str, max_duration: float = None, player_name: str = None, return_details: bool = False) -> tuple:
+    """
+    Identifies the true climax window (t_start, t_end, cx, cy, best_score) using
+    confirmed frags, verified medals, round wins, deduplicated damage hits, and audio/visual impact peaks.
+    Never lets static pre-existing scoreboard/roster 'DEAD' entries hijack slow-motion timing.
+    """
+    try:
+        if not player_name:
+            player_name = load_config().get("player_name", "Player")
+
+        tl = analyze_video_timeline(video_path, player_name=player_name, max_duration=max_duration)
+        dur = tl.get("duration", 0.0)
+        if dur <= 0:
+            return None
+        limit_time = tl.get("limit_time", dur)
+        w = tl.get("w", 2560)
+        h = tl.get("h", 1440)
+
+        frag_onsets = [fo for fo in tl.get("frag_onsets", []) if fo.get("source") != "preclip"]
+        medal_onsets = tl.get("medal_onsets", [])
+        win_events = tl.get("win_events", [])
+        dedup_damages = tl.get("damage_events", [])
+        death_events = tl.get("death_events", [])
+
+        MEDAL_WEIGHTS = {
+            "medal_midair": 240,
+            "medal_excellent": 230,
+            "medal_perforated": 230,
+            "medal_headshot": 220,
+            "medal_combokill": 210,
+            "medal_gauntlet": 210,
+            "medal_impressive": 180,
+            "medal_firstfrag": 170,
+            "medal_quadgod": 200,
+            "medal_rampage": 170,
+            "medal_revenge": 160,
+            "medal_accuracy": 110,
+        }
+
+        candidates = []
+
+        # 1. Score every genuine frag onset
+        for idx, fo in enumerate(frag_onsets):
+            tf = fo["t"]
+            if tf >= limit_time - 0.15:
+                continue
+            sc = 220.0
+            # Early warmup/opening frags (< 1.5s) are slightly discounted when a later frag exists
+            if tf < 1.5 and idx < len(frag_onsets) - 1:
+                sc -= 60.0
+
+            # Medal synergy near this frag
+            has_special_medal = False
+            for tm, mk, _ in medal_onsets:
+                if (tf - 0.8) <= tm <= (tf + 1.0):
+                    sc += MEDAL_WEIGHTS.get(mk, 90)
+                    has_special_medal = True
+
+            # Round-ending frag bonus
+            if any((tf - 0.3) <= tw <= (tf + 2.0) for tw, _ in win_events):
+                sc += 140.0
+
+            # Multi-frag combo bonus (2nd/finishing kill within 2.5s of previous kill)
+            paired_start = None
+            if idx > 0 and 0.2 <= (tf - frag_onsets[idx - 1]["t"]) <= 2.4:
+                sc += 120.0
+                if (tf - frag_onsets[idx - 1]["t"]) <= 1.35:
+                    paired_start = frag_onsets[idx - 1]["t"]
+
+            # High-damage hits leading right into the frag
+            for td, dval, _, _ in dedup_damages:
+                if (tf - 1.2) <= td <= (tf + 0.3):
+                    if dval >= 380:
+                        sc += 180.0
+                    elif dval >= 95:
+                        sc += 65.0
+                    elif dval == 80:
+                        sc += 50.0
+                    elif dval >= 40:
+                        sc += 20.0
+
+            # Prefer finishing climax over earlier filler frags when excitement is comparable
+            sc += tf * 2.5
+            candidates.append({
+                "score": sc,
+                "t": tf,
+                "paired_start": paired_start,
+                "weapon": fo.get("weapon") or "",
+                "is_frag": True,
+                "has_medal": has_special_medal,
+            })
+
+        # 2. Score standalone medals (e.g. Impressive without frag)
+        for tm, mk, _ in medal_onsets:
+            if tm >= limit_time - 0.15:
+                continue
+            if any(abs(c["t"] - tm) <= 1.1 for c in candidates):
+                continue
+            sc = 150.0 + MEDAL_WEIGHTS.get(mk, 80) * 0.7 + tm * 1.5
+            candidates.append({"score": sc, "t": tm, "paired_start": None, "weapon": "", "is_frag": False, "has_medal": True})
+
+        # 3. Score standalone high-damage events (e.g. 400 dmg nade, direct 100 rocket without kill)
+        for td, dval, _, _ in dedup_damages:
+            if td < 0.8 or td >= limit_time - 0.25:
+                continue
+            if any(abs(c["t"] - td) <= 1.2 for c in candidates):
+                continue
+            sc = float(dval) + td * 1.2
+            if dval >= 380:
+                sc += 180.0
+            candidates.append({"score": sc, "t": td, "paired_start": None, "weapon": "", "is_frag": False, "has_medal": False})
+
+        # 4. Fallback: player death duel or mid-clip visual flash peak
+        if not candidates:
+            late_deaths = [t for t, _, _ in death_events if 2.5 <= t < limit_time - 0.2]
+            if late_deaths:
+                candidates.append({"score": 80.0, "t": late_deaths[0], "paired_start": None, "weapon": "", "is_frag": False, "has_medal": False})
+            else:
+                vis = [v for v in tl.get("visual_activity", []) if 1.0 <= v[0] < limit_time - 0.4]
+                if vis:
+                    bv = max(vis, key=lambda v: v[1])
+                    candidates.append({"score": 40.0, "t": bv[0], "paired_start": None, "weapon": "", "is_frag": False, "has_medal": False})
+                else:
+                    t_mid = max(0.5, limit_time * 0.65)
+                    candidates.append({"score": 10.0, "t": t_mid, "paired_start": None, "weapon": "", "is_frag": False, "has_medal": False})
+
+        winner = max(candidates, key=lambda c: c["score"])
+        t_impact, cx, cy = _refine_impact_moment(video_path, winner["t"], limit_time, tl, player_name)
+        best_score = int(round(winner["score"]))
+
+        # Determine active weapon around climax to tailor anticipation lead-in
+        wep_climax = winner["weapon"]
+        if not wep_climax:
+            near_w = Counter(
+                wn for tw, wn in tl.get("weapon_timeline", [])
+                if (t_impact - 0.70) <= tw <= (t_impact + 0.15) and wn != "Gauntlet"
+            )
+            if near_w:
+                wep_climax = near_w.most_common(1)[0][0]
+
+        is_projectile = any(k in (wep_climax or "").lower() for k in ("rocket", "grenade", "plasma", "bfg"))
+        pre_pad = 0.45 if is_projectile else 0.35
+        post_pad = 0.65
+
+        if winner["paired_start"] is not None:
+            t_start = max(0.30, winner["paired_start"] - 0.35)
+            t_end = min(limit_time - 0.35, t_impact + 0.55)
+            if (t_end - t_start) > 1.55:
+                t_start = max(0.30, t_end - 1.55)
+        else:
+            t_start = max(0.30, t_impact - pre_pad)
+            t_end = min(limit_time - 0.35, t_impact + post_pad)
+            # Preserve at least 0.55s of normal-speed aftermath when clip has trailing footage
+            if (limit_time - t_impact) >= 1.15:
+                t_end = min(t_end, limit_time - 0.55)
+
+        if t_end <= t_start + 0.45:
+            t_start = max(0.25, min(t_start, limit_time - 0.85))
+            t_end = min(limit_time - 0.15, t_start + 0.90)
+
+        if return_details:
+            return t_start, t_end, cx, cy, best_score, t_impact
+        return t_start, t_end, cx, cy, best_score
     except Exception as e:
         print(f"Action climax detection notice: {e}")
         return None
@@ -1480,6 +2515,19 @@ def adjust_ass_for_slowmo(ass_path: str, t_start: float, t_end: float, repeat_fa
         print("Subtitle slowmo adjust notice:", e)
         return ass_path
 
+def _build_atempo_chain(speed: float) -> str:
+    """Builds a valid FFmpeg atempo filter chain for any positive playback speed."""
+    s = max(0.05, float(speed))
+    parts = []
+    while s < 0.5:
+        parts.append("atempo=0.5")
+        s *= 2.0
+    while s > 2.0:
+        parts.append("atempo=2.0")
+        s /= 2.0
+    parts.append(f"atempo={s:.6f}")
+    return ",".join(parts)
+
 def render_action_slowmo_short(
     video_path: str,
     output_path: str,
@@ -1514,21 +2562,32 @@ def render_action_slowmo_short(
         w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
 
-        climax_data = action_climax_window or detect_action_climax_window(video_path, max_duration=limit_time)
+        climax_data = action_climax_window or detect_action_climax_window(video_path, max_duration=limit_time, return_details=True)
         if not climax_data:
             cap.release()
             return False
 
-        t_start, t_end, cx, cy, score = climax_data
+        if len(climax_data) >= 6:
+            t_start, t_end, cx, cy, score, t_impact = climax_data[:6]
+        else:
+            t_start, t_end, cx, cy, score = climax_data[:5]
+            t_impact = t_start + (t_end - t_start) * 0.42
+
         if t_start >= limit_time - 0.4:
             cap.release()
             return False
 
-        f_start = int(fps * t_start)
-        f_end = int(fps * t_end)
+        f_limit = min(total_frames, int(round(fps * limit_time)))
+        f_start = max(1, int(round(fps * t_start)))
+        f_end = min(f_limit - 1, int(round(fps * t_end)))
         if f_end <= f_start:
             cap.release()
             return False
+
+        # Frame-exact segment timestamps keep audio/video & subtitles locked to zero drift
+        t_a_start = f_start / fps
+        t_a_end = (f_end + 1) / fps
+        t_a_limit = f_limit / fps
 
         repeat_factor = max(2, int(round(1.0 / max(0.1, slowmo_speed))))
 
@@ -1577,8 +2636,7 @@ def render_action_slowmo_short(
         cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
         frame_idx = 0
         last_action_frame = None
-        f_limit = int(fps * limit_time)
-        has_aftermath = (f_end < f_limit - int(fps * 0.3))
+        has_aftermath = (f_end < f_limit - int(fps * 0.25))
 
         while True:
             ret, frame = cap.read()
@@ -1604,12 +2662,21 @@ def render_action_slowmo_short(
                 writer.write(scaled)
 
             elif frame_idx <= f_end:
-                # 2. Action climax slow-mo zoom with emojis & highlight banner
+                # 2. Action climax slow-mo zoom with smooth ease-in/ease-out, emojis & highlight banner
                 progress = (frame_idx - f_start) / float(max(1, f_end - f_start))
-                cur_w = int(std_w + (zoom_w - std_w) * min(1.0, progress * 3.5))
+                if progress < 0.25:
+                    z_amt = progress / 0.25
+                elif progress > 0.85 and has_aftermath:
+                    z_amt = max(0.0, (1.0 - progress) / 0.15)
+                else:
+                    z_amt = 1.0
+                # Smoothstep easing
+                z_amt = z_amt * z_amt * (3.0 - 2.0 * z_amt)
+
+                cur_w = int(std_w + (zoom_w - std_w) * z_amt)
                 cur_h = int(cur_w * 16 / 9)
-                cur_cx = int(std_x + std_w//2 + (zoom_cx - (std_x + std_w//2)) * min(1.0, progress * 3.5))
-                cur_cy = int(std_y + std_h//2 + (zoom_cy - (std_y + std_h//2)) * min(1.0, progress * 3.5))
+                cur_cx = int(std_x + std_w // 2 + (zoom_cx - (std_x + std_w // 2)) * z_amt)
+                cur_cy = int(std_y + std_h // 2 + (zoom_cy - (std_y + std_h // 2)) * z_amt)
 
                 x1 = max(0, min(w - cur_w, cur_cx - cur_w // 2))
                 y1 = max(0, min(h - cur_h, cur_cy - cur_h // 2))
@@ -1618,7 +2685,7 @@ def render_action_slowmo_short(
 
                 if enable_emojis and banner_img:
                     pil_frame = Image.fromarray(cv2.cvtColor(scaled, cv2.COLOR_BGR2RGB))
-                    pil_frame.paste(banner_img, ((out_w - 1200) // 2, 200), banner_img)
+                    pil_frame.paste(banner_img, ((out_w - 1200) // 2, 45), banner_img)
                     offset_y = int(np.sin(progress * np.pi * 3) * 25)
                     if len(emoji_imgs) >= 1:
                         pil_frame.paste(emoji_imgs[0], (80, 1100 + offset_y), emoji_imgs[0])
@@ -1666,14 +2733,15 @@ def render_action_slowmo_short(
         temp_mixed_a = f"/tmp/slowmo_mixed_a_{int(time.time()*1000)}.wav"
 
         subprocess.run([
-            "ffmpeg", "-y", "-ss", "0.0", "-to", str(t_start),
+            "ffmpeg", "-y", "-ss", "0.0", "-to", f"{t_a_start:.6f}",
             "-i", video_path, "-vn", "-c:a", "pcm_s16le", temp_normal_a
         ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
+        atempo_chain = _build_atempo_chain(1.0 / repeat_factor)
         subprocess.run([
-            "ffmpeg", "-y", "-ss", str(t_start), "-to", str(t_end),
+            "ffmpeg", "-y", "-ss", f"{t_a_start:.6f}", "-to", f"{t_a_end:.6f}",
             "-i", video_path, "-vn",
-            "-af", "atempo=0.5,atempo=0.5,lowpass=f=3500",
+            "-af", f"{atempo_chain},lowpass=f=3500",
             "-c:a", "pcm_s16le", temp_slow_a
         ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -1682,7 +2750,7 @@ def render_action_slowmo_short(
 
         if has_aftermath:
             subprocess.run([
-                "ffmpeg", "-y", "-ss", str(t_end), "-to", str(limit_time),
+                "ffmpeg", "-y", "-ss", f"{t_a_end:.6f}", "-to", f"{t_a_limit:.6f}",
                 "-i", video_path, "-vn", "-c:a", "pcm_s16le", temp_after_a
             ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             inputs.extend(["-i", temp_after_a])
@@ -1695,8 +2763,11 @@ def render_action_slowmo_short(
         impact_sfx = extract_quake_sound_to_temp("sound/feedback/impact6.ogg", "quake_impact6.ogg")
         announcer_vo = extract_quake_sound_to_temp(meta["vo_path"], f"quake_vo_{Path(meta['vo_path']).name}")
 
-        s_ms = int(t_start * 1000)
-        vo_ms = s_ms + 180
+        # Trigger impact SFX & announcer VO right at the remapped impact frame inside slow-mo
+        t_impact_clamped = max(t_a_start, min(t_a_end - 0.05, t_impact))
+        impact_rendered_sec = t_a_start + (t_impact_clamped - t_a_start) * repeat_factor
+        s_ms = max(0, int(round(impact_rendered_sec * 1000)))
+        vo_ms = s_ms + 160
 
         if enable_audio_sfx and impact_sfx and os.path.exists(impact_sfx):
             inputs.extend(["-i", impact_sfx])
@@ -1716,8 +2787,8 @@ def render_action_slowmo_short(
         num_mix = 1 + (1 if (enable_audio_sfx and impact_sfx and os.path.exists(impact_sfx)) else 0) + (1 if (enable_audio_sfx and announcer_vo and os.path.exists(announcer_vo)) else 0)
         filter_parts.append(f"{mix_inputs}amix=inputs={num_mix}:duration=first:dropout_transition=2[mixed]")
 
-        aftermath_dur = (limit_time - t_end) if has_aftermath else (36.0 / fps)
-        total_rendered_dur = t_start + (t_end - t_start) * repeat_factor + aftermath_dur
+        aftermath_dur = (t_a_limit - t_a_end) if has_aftermath else (36.0 / fps)
+        total_rendered_dur = t_a_start + (t_a_end - t_a_start) * repeat_factor + aftermath_dur
         fade_start = max(1.0, total_rendered_dur - 0.4)
         filter_parts.append(f"[mixed]afade=t=out:st={fade_start:.2f}:d=0.4,loudnorm=I={target_lufs}:LRA=7:TP={true_peak}[outa]")
 
@@ -1730,7 +2801,7 @@ def render_action_slowmo_short(
 
         adjusted_ass = None
         if subtitles_ass_path and os.path.exists(subtitles_ass_path):
-            adjusted_ass = adjust_ass_for_slowmo(subtitles_ass_path, t_start, t_end, repeat_factor)
+            adjusted_ass = adjust_ass_for_slowmo(subtitles_ass_path, t_a_start, t_a_end, repeat_factor)
 
         vf_args = []
         if adjusted_ass and os.path.exists(adjusted_ass):
@@ -1763,7 +2834,7 @@ def render_action_slowmo_short(
                     pass
 
         if res.returncode == 0 and os.path.exists(output_path) and os.path.getsize(output_path) > 1000:
-            print(f"[Action Slow-Mo] Rendered enhanced short ({t_start:.2f}s -> {t_end:.2f}s zoomed {repeat_factor}x slow-mo with Quake VO: {Path(meta['vo_path']).stem}).")
+            print(f"[Action Slow-Mo] Rendered enhanced short ({t_a_start:.2f}s -> {t_a_end:.2f}s @ {repeat_factor}x slow-mo, impact={t_impact_clamped:.2f}s, VO={Path(meta['vo_path']).stem}).")
             return True
 
         return False
@@ -2046,8 +3117,11 @@ def generate_metadata(video_path: str, config: dict, enemy: str = "", weapon: st
     if custom_title:
         title = custom_title
     elif special_play and special_play in TEMPLATES_SPECIAL_FEATS:
-        title = random.choice(TEMPLATES_SPECIAL_FEATS[special_play]).format(
-            player=player, enemy=enemy or "OPPONENTS", weapon=(weapon or "RAILGUN").upper()
+        tpl = random.choice(TEMPLATES_SPECIAL_FEATS[special_play])
+        if not enemy:
+            tpl = re.sub(r'\s+vs\s+\{enemy\}', '', tpl)
+        title = tpl.format(
+            player=player, enemy=enemy, weapon=(weapon or "RAILGUN").upper()
         )
     elif has_multiple_enemies:
         title = random.choice(TEMPLATES_TWO_FRAGS_GENERIC).format(
@@ -2956,24 +4030,6 @@ def upload_video(video_path: str, enemy: str = None, weapon: str = None, special
     custom_title = custom_title or overrides.get("custom_title")
     custom_desc = custom_desc or overrides.get("custom_desc")
 
-    if prompt:
-        e, w, s, c = prompt_frag_details(video_path, player_name)
-        if e is None and w is None and s is None and c is None:
-            print("Upload cancelled by user.")
-            _cleanup_temp_files([temp_trimmed_source])
-            return
-        enemy = e or enemy or ""
-        weapon = w or weapon or ""
-        special_play = s or special_play or ""
-        custom_title = c or custom_title or ""
-    elif not enemy or not weapon:
-        notify("🔍 Analyzing Video...", f"{Path(video_path).name}\nDetecting enemy frags & weapons...", icon="video-x-generic", expire_ms=3000)
-        auto_data = analyze_video_gameplay(video_path, player_name=player_name)
-        enemy = enemy or auto_data.get("enemy", "")
-        weapon = weapon or auto_data.get("weapon", "")
-        special_play = special_play or auto_data.get("feat", "")
-        custom_title = custom_title or ""
-
     dur = 15.0
     try:
         dur_res = subprocess.run(
@@ -3000,6 +4056,24 @@ def upload_video(video_path: str, enemy: str = None, weapon: str = None, special
         if has_cut and cut_t < dur - 0.1:
             cut_duration = cut_t
             print(f"[Clip Cut] Ending trimmed to {cut_duration:.2f}s ({reason}) to cut out erroneous post-round/respawn/chime footage.")
+
+    if prompt:
+        e, w, s, c = prompt_frag_details(video_path, player_name)
+        if e is None and w is None and s is None and c is None:
+            print("Upload cancelled by user.")
+            _cleanup_temp_files([temp_trimmed_source])
+            return
+        enemy = e or enemy or ""
+        weapon = w or weapon or ""
+        special_play = s or special_play or ""
+        custom_title = c or custom_title or ""
+    elif not enemy or not weapon:
+        notify("🔍 Analyzing Video...", f"{Path(video_path).name}\nDetecting enemy frags & weapons...", icon="video-x-generic", expire_ms=3000)
+        auto_data = analyze_video_gameplay(video_path, player_name=player_name, max_duration=cut_duration)
+        enemy = enemy or auto_data.get("enemy", "")
+        weapon = weapon or auto_data.get("weapon", "")
+        special_play = special_play or auto_data.get("feat", "")
+        custom_title = custom_title or ""
 
     is_shorts = (shorts is True) or (shorts is None and config.get("shorts_mode", True) and dur <= 60.0)
     shorts_style = shorts_style or config.get("shorts_style", "crop")
@@ -3035,6 +4109,10 @@ def upload_video(video_path: str, enemy: str = None, weapon: str = None, special
         slowmo_notice = f"\nAction Climax Slow-Mo ({speed_action_slowmo}x) & SFX" if (shorts_style == "crop" and enable_action_slowmo) else ""
         notify("📱 Creating YouTube Short (9:16)...", f"{Path(video_path).name}{cut_notice}{chat_notice}{hud_notice}{slowmo_notice}\nFormatting {style_desc} with NVENC...", icon="video-x-generic", expire_ms=3500)
 
+        climax_details = None
+        if shorts_style == "crop" and enable_action_slowmo:
+            climax_details = detect_action_climax_window(video_path, max_duration=cut_duration, player_name=player_name, return_details=True)
+
         shorts_target = None
         target_lufs = float(config.get("audio_loudness_i", -15.0))
         target_tp = float(config.get("audio_true_peak", -1.5))
@@ -3054,7 +4132,8 @@ def upload_video(video_path: str, enemy: str = None, weapon: str = None, special
                 slowmo_speed=speed_action_slowmo,
                 enable_zoom=enable_zoom,
                 enable_emojis=enable_emojis,
-                enable_audio_sfx=enable_audio_sfx
+                enable_audio_sfx=enable_audio_sfx,
+                action_climax_window=climax_details,
             )
         except Exception as e:
             print("Shorts conversion failed:", e)
@@ -3063,9 +4142,14 @@ def upload_video(video_path: str, enemy: str = None, weapon: str = None, special
 
         if shorts_target and os.path.exists(shorts_target):
             s_title, s_desc, s_tags = generate_metadata(video_path, config, enemy, weapon, special_play, custom_title, is_shorts=True, server_info=server_info, player=player_name, custom_desc=custom_desc)
+            thumb_focus = None
+            if climax_details and len(climax_details) >= 2:
+                repeat_f = max(2, int(round(1.0 / max(0.1, speed_action_slowmo))))
+                cs, ce = climax_details[0], climax_details[1]
+                thumb_focus = (cs, cs + (ce - cs) * repeat_f)
             s_thumb = None
             try:
-                s_thumb = extract_action_thumbnail(shorts_target)
+                s_thumb = extract_action_thumbnail(shorts_target, focus_window=thumb_focus)
             except Exception:
                 pass
             upload_parts.append({
