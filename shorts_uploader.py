@@ -269,7 +269,7 @@ def clean_player_name(raw: str, server_players: list = None, player_name: str = 
         return ''
     if re.search(r'\b(1st|2nd|3rd|\d+th)\s+place\b|\bplace\s+with\b', s, re.I):
         return ''
-    if re.search(r'\b(joined\s+the|disconnected|entered\s+the\s+game|personal\s+teleporter)\b', s, re.I):
+    if re.search(r'\b(joined\s+the|disconnected|entered\s+the\s+game|personal\s+teleporter)\b|no\s*item[\W_]*(?:to[\W_]*use)?', s, re.I):
         return ''
     if 'score' in s.lower() and ('k' in s.lower() or 'd' in s.lower()):
         return ''
@@ -736,6 +736,45 @@ def _extract_audio_envelope(video_path: str, bin_sec: float = 0.05) -> list:
             except OSError:
                 pass
 
+def _slice_timeline_to_limit(tl: dict, limit_time: float) -> dict:
+    """Slices a cached full-clip timeline dictionary down to `limit_time` without re-running OCR."""
+    cutoff = limit_time + 0.05
+    medal_detections = [m for m in tl.get("medal_detections", []) if m[0] <= cutoff]
+    medal_onsets = [m for m in tl.get("medal_onsets", []) if m[0] <= cutoff]
+    frag_onsets = [dict(fo) for fo in tl.get("frag_onsets", []) if fo["t"] <= cutoff]
+    audio_env = [a for a in tl.get("audio_env", []) if a[0] <= cutoff]
+    win_events = [w for w in tl.get("win_events", []) if w[0] <= cutoff]
+    death_events = [d for d in tl.get("death_events", []) if d[0] <= cutoff]
+    respawn_events = [r for r in tl.get("respawn_events", []) if r[0] <= cutoff]
+    killfeed_events = [k for k in tl.get("killfeed_events", []) if k[0] <= cutoff]
+    medal_keys = {m[1] for m in medal_onsets}
+    frag_weps = [fo.get("weapon") for fo in frag_onsets]
+    flags = dict(tl.get("ocr_flags", {}))
+    flags["has_midair_text"] = "medal_midair" in medal_keys
+    flags["has_excellent"] = "medal_excellent" in medal_keys
+    flags["has_impressive"] = "medal_impressive" in medal_keys
+    flags["has_humiliation"] = "medal_gauntlet" in medal_keys
+    flags["has_telefrag"] = "Telefrag" in frag_weps
+    return {
+        **tl,
+        "limit_time": min(tl.get("duration", limit_time), limit_time),
+        "weapon_timeline": [w for w in tl.get("weapon_timeline", []) if w[0] <= cutoff],
+        "medal_onsets": medal_onsets,
+        "medal_detections": medal_detections,
+        "visual_activity": [v for v in tl.get("visual_activity", []) if v[0] <= cutoff],
+        "frag_onsets": frag_onsets,
+        "frag_banner_events": [b for b in tl.get("frag_banner_events", []) if b[0] <= cutoff],
+        "killfeed_events": killfeed_events,
+        "damage_events": [d for d in tl.get("damage_events", []) if d[0] <= cutoff],
+        "raw_damage_events": [d for d in tl.get("raw_damage_events", []) if d[0] <= cutoff],
+        "death_events": death_events,
+        "win_events": win_events,
+        "respawn_events": respawn_events,
+        "ocr_flags": flags,
+        "audio_env": audio_env,
+    }
+
+
 def analyze_video_timeline(video_path: str, player_name: str = "Player", max_duration: float = None, server_players: list = None) -> dict:
     """
     Single sequential scan of the video extracting:
@@ -754,12 +793,19 @@ def analyze_video_timeline(video_path: str, player_name: str = "Player", max_dur
     p = Path(video_path)
     try:
         st = p.stat()
-        sig = (str(p.resolve()), st.st_mtime_ns, st.st_size, player_name, round(float(max_duration), 2) if max_duration else None)
+        base_sig = (str(p.resolve()), st.st_mtime_ns, st.st_size, player_name)
     except OSError:
-        sig = (str(video_path), 0, 0, player_name, round(float(max_duration), 2) if max_duration else None)
+        base_sig = (str(video_path), 0, 0, player_name)
 
+    sig = base_sig + (round(float(max_duration), 2) if max_duration else None,)
     if sig in _TIMELINE_CACHE:
         return _TIMELINE_CACHE[sig]
+
+    full_sig = base_sig + (None,)
+    if max_duration is not None and full_sig in _TIMELINE_CACHE:
+        sliced = _slice_timeline_to_limit(_TIMELINE_CACHE[full_sig], float(max_duration))
+        _TIMELINE_CACHE[sig] = sliced
+        return sliced
 
     if server_players is None:
         server_players = []
@@ -1013,8 +1059,21 @@ def analyze_video_timeline(video_path: str, player_name: str = "Player", max_dur
         merged_banner = False
         for fo in frag_onsets:
             if fo["source"] == "banner" and (t - fo.get("last_t", fo["t"])) <= 1.1:
-                if (not fo["victim"] and not v) or (fo["victim"] and v and _names_similar(fo["victim"], v)):
-                    fo["victim"] = _pick_better_name(fo["victim"], v, known_server_players)
+                same_name = (not fo["victim"] and not v) or (fo["victim"] and v and _names_similar(fo["victim"], v))
+                # Handle continuous fading center-banner text whose trailing characters blur
+                fading_same = False
+                if not same_name and fo["victim"] and v and (t - fo.get("last_t", fo["t"])) <= 0.65:
+                    import difflib
+                    if fo["victim"][0].lower() == v[0].lower() and difflib.SequenceMatcher(None, fo["victim"].lower(), v.lower()).ratio() >= 0.58:
+                        has_new_kf = any(
+                            is_k and abs(kt - t) <= 1.2 and kvic and not _names_similar(kvic, fo["victim"])
+                            for kt, kvic, _, is_k, _, _, _ in killfeed_events
+                        )
+                        if not has_new_kf:
+                            fading_same = True
+                if same_name or fading_same:
+                    if same_name:
+                        fo["victim"] = _pick_better_name(fo["victim"], v, known_server_players)
                     fo["last_t"] = t
                     merged_banner = True
                     break
@@ -2442,25 +2501,33 @@ def detect_action_climax_window(video_path: str, max_duration: float = None, pla
             if near_w:
                 wep_climax = near_w.most_common(1)[0][0]
 
+        # Per-clip varied, shorter slow-motion timing (errs shorter so slow-mo stays snappy & varied)
+        rng = random.Random(f"{Path(video_path).name}|{dur:.3f}|{t_impact:.3f}")
         is_projectile = any(k in (wep_climax or "").lower() for k in ("rocket", "grenade", "plasma", "bfg"))
-        pre_pad = 0.45 if is_projectile else 0.35
-        post_pad = 0.65
+        pre_pad = rng.uniform(0.28, 0.40) if is_projectile else rng.uniform(0.20, 0.30)
+        post_pad = rng.uniform(0.32, 0.49)
 
         if winner["paired_start"] is not None:
-            t_start = max(0.30, winner["paired_start"] - 0.35)
-            t_end = min(limit_time - 0.35, t_impact + 0.55)
-            if (t_end - t_start) > 1.55:
-                t_start = max(0.30, t_end - 1.55)
+            pre_lead = rng.uniform(0.20, 0.29)
+            max_paired_span = rng.uniform(0.95, 1.24)
+            anchor_end_t = max(t_impact, winner["t"])
+            t_start = max(0.30, winner["paired_start"] - pre_lead)
+            t_end = min(limit_time - 0.35, anchor_end_t + rng.uniform(0.30, 0.44))
+            if (t_end - t_start) > max_paired_span:
+                t_start = max(0.30, t_end - max_paired_span)
+            if t_impact < t_start + 0.12:
+                t_start = max(0.30, min(t_start, t_impact - 0.20))
         else:
             t_start = max(0.30, t_impact - pre_pad)
             t_end = min(limit_time - 0.35, t_impact + post_pad)
-            # Preserve at least 0.55s of normal-speed aftermath when clip has trailing footage
-            if (limit_time - t_impact) >= 1.15:
-                t_end = min(t_end, limit_time - 0.55)
+            # Preserve at least 0.50s of normal-speed aftermath when clip has trailing footage
+            if (limit_time - t_impact) >= 1.05:
+                t_end = min(t_end, limit_time - 0.50)
 
-        if t_end <= t_start + 0.45:
-            t_start = max(0.25, min(t_start, limit_time - 0.85))
-            t_end = min(limit_time - 0.15, t_start + 0.90)
+        if t_end <= t_start + 0.42:
+            min_span = rng.uniform(0.54, 0.76)
+            t_start = max(0.25, min(t_start, limit_time - (min_span + 0.15)))
+            t_end = min(limit_time - 0.15, t_start + min_span)
 
         if return_details:
             return t_start, t_end, cx, cy, best_score, t_impact
@@ -2637,6 +2704,10 @@ def render_action_slowmo_short(
         frame_idx = 0
         last_action_frame = None
         has_aftermath = (f_end < f_limit - int(fps * 0.25))
+        rng_r = random.Random(f"{Path(video_path).name}|{f_start}|{f_end}")
+        impact_frac = (t_impact - t_a_start) / max(0.05, (t_a_end - t_a_start))
+        zoom_in_end = min(0.38, max(0.18, impact_frac * rng_r.uniform(0.62, 0.80)))
+        zoom_out_start = rng_r.uniform(0.80, 0.88)
 
         while True:
             ret, frame = cap.read()
@@ -2662,12 +2733,12 @@ def render_action_slowmo_short(
                 writer.write(scaled)
 
             elif frame_idx <= f_end:
-                # 2. Action climax slow-mo zoom with smooth ease-in/ease-out, emojis & highlight banner
+                # 2. Action climax slow-mo zoom with varied smooth ease-in/ease-out, emojis & highlight banner
                 progress = (frame_idx - f_start) / float(max(1, f_end - f_start))
-                if progress < 0.25:
-                    z_amt = progress / 0.25
-                elif progress > 0.85 and has_aftermath:
-                    z_amt = max(0.0, (1.0 - progress) / 0.15)
+                if progress < zoom_in_end:
+                    z_amt = progress / zoom_in_end
+                elif progress > zoom_out_start and has_aftermath:
+                    z_amt = max(0.0, (1.0 - progress) / max(0.05, 1.0 - zoom_out_start))
                 else:
                     z_amt = 1.0
                 # Smoothstep easing
@@ -3458,9 +3529,34 @@ def _get_pending_job_dirs() -> list:
         if jf.is_file():
             data = _read_json_file(jf, None)
             if isinstance(data, dict) and data.get("pending_parts"):
-                jobs.append((float(data.get("created_at", 0.0)), d, data))
-    jobs.sort(key=lambda item: item[0])
+                sort_ts = float(data.get("scheduled_at") or data.get("created_at") or 0.0)
+                jobs.append((sort_ts, d, data))
+    jobs.sort(key=lambda item: (item[0], float(item[2].get("created_at", 0.0))))
     return jobs
+
+
+def _safe_move_to_uploaded(src_path: Path, uploaded_dir: Path) -> Path:
+    """Copies `src_path` safely to `uploaded_dir`, verifies integrity, then removes `src_path`."""
+    uploaded_dir.mkdir(parents=True, exist_ok=True)
+    dest_target = uploaded_dir / src_path.name
+    src_size = src_path.stat().st_size
+    if not (dest_target.is_file() and dest_target.stat().st_size == src_size):
+        tmp_copy = uploaded_dir / f".copy_{os.getpid()}_{src_path.name}"
+        try:
+            shutil.copy2(str(src_path), str(tmp_copy))
+            if tmp_copy.stat().st_size != src_size:
+                raise IOError(f"Size mismatch copying {src_path.name} to uploaded/")
+            os.replace(str(tmp_copy), str(dest_target))
+        except Exception:
+            if tmp_copy.exists():
+                try:
+                    tmp_copy.unlink()
+                except OSError:
+                    pass
+            raise
+    if src_path.resolve() != dest_target.resolve() and src_path.exists():
+        src_path.unlink()
+    return dest_target
 
 
 def _archive_uploaded_sources(
@@ -3470,8 +3566,8 @@ def _archive_uploaded_sources(
     final_uploaded_dir: str = None,
 ):
     """
-    Moves the uploaded source clip into 'uploaded/' and any companion *_Short.mp4
-    files into sibling '../shorts/'. Works whether source starts in 'exported/' or 'exported/queued/'.
+    Copies/moves the uploaded source clip safely into 'uploaded/' and any companion
+    *_Short.mp4 files into sibling '../shorts/'. Works from 'exported/' or 'exported/queued/'.
     """
     dest_moved_path = None
     try:
@@ -3483,6 +3579,13 @@ def _archive_uploaded_sources(
                     candidate = p
                     break
         if not candidate:
+            if source_video_path:
+                src_p = Path(source_video_path)
+                base_dir = src_p.parent.parent if src_p.parent.name in ("queued", "uploaded") else src_p.parent
+                uploaded_dir = Path(final_uploaded_dir) if final_uploaded_dir else (base_dir / "uploaded")
+                already_up = uploaded_dir / src_p.name
+                if already_up.is_file():
+                    return already_up
             return None
 
         base_export_dir = candidate.parent.parent if candidate.parent.name in ("queued", "uploaded") else candidate.parent
@@ -3497,26 +3600,24 @@ def _archive_uploaded_sources(
             for search_dir in (base_export_dir, base_export_dir / "queued"):
                 base_orig = search_dir / f"{base_stem}.mp4"
                 if base_orig.is_file():
-                    uploaded_dir.mkdir(parents=True, exist_ok=True)
-                    dest_target = uploaded_dir / base_orig.name
-                    shutil.move(str(base_orig), str(dest_target))
+                    dest_target = _safe_move_to_uploaded(base_orig, uploaded_dir)
                     dest_moved_path = dest_target
-                    print(f"Moved original video to subfolder: {dest_target}")
+                    print(f"Archived original video to uploaded folder: {dest_target}")
                     break
         elif candidate.parent != uploaded_dir:
-            uploaded_dir.mkdir(parents=True, exist_ok=True)
-            dest_target = uploaded_dir / candidate.name
-            shutil.move(str(candidate), str(dest_target))
+            dest_target = _safe_move_to_uploaded(candidate, uploaded_dir)
             dest_moved_path = dest_target
-            print(f"Moved uploaded video to subfolder: {dest_target}")
+            print(f"Archived original video to uploaded folder: {dest_target}")
             for search_dir in (base_export_dir, base_export_dir / "queued"):
                 for comp in search_dir.glob(f"{candidate.stem}*_Short.mp4"):
                     if comp.is_file():
                         shorts_dir.mkdir(parents=True, exist_ok=True)
                         shutil.move(str(comp), str(shorts_dir / comp.name))
                         print(f"Moved companion Short out of exported: {shorts_dir / comp.name}")
+        else:
+            dest_moved_path = candidate
     except Exception as move_err:
-        print(f"Notice: Could not move uploaded video: {move_err}")
+        print(f"Notice: Could not archive uploaded video: {move_err}")
     return dest_moved_path
 
 
@@ -3547,10 +3648,14 @@ def _enqueue_upload_job(
     uploaded_links: list,
     reason: str,
     temp_trimmed_source: str = None,
+    scheduled_at: float = None,
+    keep_rendered_for_review: bool = False,
 ) -> tuple:
     """
     Persists pre-rendered Short/Widescreen media, thumbnail, and metadata under
-    ~/.config/youtube-upload/queue/ and stages the source clip in exported/queued/.
+    ~/.config/youtube-upload/queue/. When `keep_rendered_for_review=True`, leaves
+    the rendered review Short and original clip untouched in their folder until
+    the scheduled upload finishes.
     """
     orig_path = Path(original_video_path).resolve()
     orig_parent_name = orig_path.parent.name
@@ -3565,7 +3670,9 @@ def _enqueue_upload_job(
         job_dir.mkdir(parents=True, exist_ok=True)
         queued_source = None
         if orig_path.is_file():
-            if orig_parent_name == "queued":
+            if keep_rendered_for_review:
+                queued_source = None
+            elif orig_parent_name == "queued":
                 queued_source = orig_path
             elif orig_parent_name != "uploaded":
                 queued_dir = orig_path.parent / "queued"
@@ -3581,7 +3688,10 @@ def _enqueue_upload_job(
             src_media = part.get("file_path")
             if src_media:
                 src_p = Path(src_media)
-                if queued_source and not part.get("delete_media_on_done") and src_p.resolve() == orig_path:
+                if keep_rendered_for_review:
+                    part["file_path"] = str(src_p.resolve()) if src_p.exists() else str(src_p)
+                    part["keep_in_place"] = True
+                elif queued_source and not part.get("delete_media_on_done") and src_p.resolve() == orig_path:
                     part["file_path"] = str(queued_source)
                 elif part.get("delete_media_on_done") and src_p.is_file():
                     if src_media in moved_files:
@@ -3616,8 +3726,11 @@ def _enqueue_upload_job(
             "id": job_id,
             "created_at": now_ts,
             "created_iso": datetime.fromtimestamp(now_ts).astimezone().isoformat(),
+            "scheduled_at": float(scheduled_at) if scheduled_at else None,
+            "scheduled_iso": datetime.fromtimestamp(scheduled_at).astimezone().isoformat() if scheduled_at else None,
+            "keep_rendered_for_review": bool(keep_rendered_for_review),
             "reason": reason,
-            "attempts": 1,
+            "attempts": 0 if scheduled_at else 1,
             "source_video_path": str(orig_path),
             "queued_source_path": str(queued_source) if queued_source else None,
             "final_uploaded_dir": str(final_uploaded_dir),
@@ -3639,7 +3752,8 @@ def _enqueue_upload_job(
 
         total_pending = len(_get_pending_job_dirs())
 
-    _log_queue(f"Enqueued {orig_path.name} ({len(persisted_parts)} part(s), reason={reason}). Queue size: {total_pending}")
+    sched_note = f", scheduled={_format_retry_time(scheduled_at)}" if scheduled_at else ""
+    _log_queue(f"Enqueued {orig_path.name} ({len(persisted_parts)} part(s), reason={reason}{sched_note}). Queue size: {total_pending}")
     return job_dir, total_pending
 
 
@@ -3820,10 +3934,10 @@ def _cleanup_temp_files(paths: list):
                 pass
 
 
-def process_upload_queue(force: bool = False) -> int:
+def process_upload_queue(force: bool = False, ignore_schedule: bool = False) -> int:
     """
-    Processes queued YouTube uploads FIFO once any daily upload/API limit cooldown
-    has elapsed (or immediately when force=True).
+    Processes queued YouTube uploads FIFO once each job's scheduled upload time arrives
+    and any daily upload/API limit cooldown has elapsed (unless force/ignore_schedule).
     """
     QUEUE_WORKER_LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
     with open(QUEUE_WORKER_LOCK_FILE, "w", encoding="utf-8") as worker_lock:
@@ -3838,11 +3952,20 @@ def process_upload_queue(force: bool = False) -> int:
             _clear_limit_state()
             return 0
 
-        state = _read_queue_state()
         now_ts = time.time()
+        due_jobs = [
+            item for item in jobs
+            if ignore_schedule or float(item[2].get("scheduled_at") or 0.0) <= now_ts
+        ]
+        if not due_jobs:
+            next_sched = min(float(item[2].get("scheduled_at") or 0.0) for item in jobs)
+            print(f"[Queue] {len(jobs)} scheduled item(s) waiting; next upload at {_format_retry_time(next_sched)}.")
+            return 0
+
+        state = _read_queue_state()
         if not force and float(state.get("next_retry_at", 0) or 0) > now_ts:
             print(
-                f"[Queue] {len(jobs)} item(s) waiting ({state.get('limit_reason', 'cooldown')}); "
+                f"[Queue] {len(due_jobs)} due item(s) waiting ({state.get('limit_reason', 'cooldown')}); "
                 f"next retry at {_format_retry_time(state['next_retry_at'])}."
             )
             return 0
@@ -3856,19 +3979,20 @@ def process_upload_queue(force: bool = False) -> int:
             _log_queue(f"Authentication required ({auth_err}); waiting for interactive sign-in.")
             notify(
                 "🔐 YouTube Re-Auth Needed",
-                f"{len(jobs)} queued clip(s) waiting. Export one clip manually or sign in to refresh token.",
+                f"{len(due_jobs)} queued clip(s) waiting. Export one clip manually or sign in to refresh token.",
                 icon="dialog-warning",
                 expire_ms=9000,
             )
             return 1
 
-        _log_queue(f"Processing {len(jobs)} queued upload job(s)...")
+        _log_queue(f"Processing {len(due_jobs)} due upload job(s) ({len(jobs)} total queued)...")
         succeeded_jobs = 0
 
-        for _, job_dir, job in jobs:
+        for _, job_dir, job in due_jobs:
             pending_parts = list(job.get("pending_parts") or [])
             uploaded_links = list(job.get("uploaded_links") or [])
             last_privacy = "public"
+            review_mode = bool(job.get("keep_rendered_for_review"))
 
             while pending_parts:
                 part = pending_parts[0]
@@ -3883,10 +4007,17 @@ def process_upload_queue(force: bool = False) -> int:
                             break
 
                 if not media_path or not os.path.exists(media_path):
-                    _log_queue(f"[Queue Warn] Missing media for {job_dir.name}; moving job to _failed.")
-                    failed_dir = QUEUE_DIR / "_failed"
-                    failed_dir.mkdir(parents=True, exist_ok=True)
-                    shutil.move(str(job_dir), str(failed_dir / job_dir.name))
+                    if review_mode and part.get("keep_in_place"):
+                        _log_queue(
+                            f"[Queue Cancelled] Review Short missing/removed by user ({Path(media_path).name if media_path else job_dir.name}); leaving original untouched."
+                        )
+                        _cleanup_temp_files([part.get("thumb_path")])
+                        shutil.rmtree(job_dir, ignore_errors=True)
+                    else:
+                        _log_queue(f"[Queue Warn] Missing media for {job_dir.name}; moving job to _failed.")
+                        failed_dir = QUEUE_DIR / "_failed"
+                        failed_dir.mkdir(parents=True, exist_ok=True)
+                        shutil.move(str(job_dir), str(failed_dir / job_dir.name))
                     pending_parts = None
                     break
 
@@ -3925,6 +4056,14 @@ def process_upload_queue(force: bool = False) -> int:
                     link = f"https://www.youtube.com/shorts/{vid_id}" if part.get("kind") == "shorts" else vid_url
                     uploaded_links.append(link)
                     pending_parts.pop(0)
+                    if review_mode and not pending_parts:
+                        dest_moved = _archive_uploaded_sources(
+                            job.get("source_video_path"),
+                            queued_source_path=job.get("queued_source_path"),
+                            shorts_archive_dir=job.get("shorts_archive_dir"),
+                            final_uploaded_dir=job.get("final_uploaded_dir"),
+                        )
+                        job["_archived_dest"] = str(dest_moved) if dest_moved else None
                     if part.get("delete_media_on_done"):
                         _cleanup_temp_files([media_path, thumb_path])
                     job["pending_parts"] = pending_parts
@@ -3949,8 +4088,7 @@ def process_upload_queue(force: bool = False) -> int:
             if pending_parts is None:
                 continue
 
-            # Job completed: archive original clip out of queued/ into uploaded/ and remove job artifacts
-            dest_moved = _archive_uploaded_sources(
+            dest_moved = Path(job["_archived_dest"]) if job.get("_archived_dest") else _archive_uploaded_sources(
                 job.get("source_video_path"),
                 queued_source_path=job.get("queued_source_path"),
                 shorts_archive_dir=job.get("shorts_archive_dir"),
@@ -3971,6 +4109,7 @@ def process_upload_queue(force: bool = False) -> int:
 def print_queue_status():
     jobs = _get_pending_job_dirs()
     state = _read_queue_state()
+    now_ts = time.time()
     print(f"Pending queued clips: {len(jobs)}")
     if state.get("limit_reason"):
         print(
@@ -3983,10 +4122,15 @@ def print_queue_status():
     for idx, (_, job_dir, data) in enumerate(jobs, 1):
         src_name = Path(data.get("source_video_path", job_dir.name)).name
         parts_str = ", ".join(p.get("kind", "video") for p in data.get("pending_parts", []))
-        print(f"  {idx}. {src_name} [{parts_str}] | attempts={data.get('attempts', 0)} | reason={data.get('reason')}")
+        sched_ts = data.get("scheduled_at")
+        if sched_ts:
+            sched_str = "due now" if float(sched_ts) <= now_ts else f"scheduled {_format_retry_time(float(sched_ts))}"
+        else:
+            sched_str = "immediate"
+        print(f"  {idx}. {src_name} [{parts_str}] | {sched_str} | attempts={data.get('attempts', 0)} | reason={data.get('reason')}")
 
 
-def upload_video(video_path: str, enemy: str = None, weapon: str = None, special_play: str = None, custom_title: str = None, prompt: bool = False, shorts: bool = None, shorts_style: str = None, dual_upload: bool = None, cut_on_death: bool = None, include_hud: bool = None, player: str = None, custom_desc: str = None, action_slowmo: bool = None, slowmo_speed: float = None, action_zoom: bool = None, action_emojis: bool = None, action_audio: bool = None, start_time: float = None, force_upload: bool = False):
+def upload_video(video_path: str, enemy: str = None, weapon: str = None, special_play: str = None, custom_title: str = None, prompt: bool = False, shorts: bool = None, shorts_style: str = None, dual_upload: bool = None, cut_on_death: bool = None, include_hud: bool = None, player: str = None, custom_desc: str = None, action_slowmo: bool = None, slowmo_speed: float = None, action_zoom: bool = None, action_emojis: bool = None, action_audio: bool = None, start_time: float = None, force_upload: bool = False, output_short_path: str = None, schedule_at: float = None, queue_only: bool = False, keep_rendered_for_review: bool = False):
     if not os.path.exists(video_path):
         notify("Upload Failed", f"File not found: {video_path}", icon="dialog-error")
         return
@@ -4141,6 +4285,11 @@ def upload_video(video_path: str, enemy: str = None, weapon: str = None, special
             _cleanup_temp_files([subtitles_ass])
 
         if shorts_target and os.path.exists(shorts_target):
+            if output_short_path:
+                dest_short = Path(output_short_path)
+                dest_short.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(shorts_target, str(dest_short))
+                shorts_target = str(dest_short)
             s_title, s_desc, s_tags = generate_metadata(video_path, config, enemy, weapon, special_play, custom_title, is_shorts=True, server_info=server_info, player=player_name, custom_desc=custom_desc)
             thumb_focus = None
             if climax_details and len(climax_details) >= 2:
@@ -4205,12 +4354,30 @@ def upload_video(video_path: str, enemy: str = None, weapon: str = None, special
         _cleanup_temp_files([temp_trimmed_source])
         return
 
+    if queue_only or (schedule_at is not None and float(schedule_at) > time.time()):
+        sched_ts = float(schedule_at) if schedule_at is not None else time.time()
+        _, total_pending = _enqueue_upload_job(
+            original_video_to_move,
+            upload_parts,
+            [],
+            "scheduled" if schedule_at else "queued",
+            temp_trimmed_source=temp_trimmed_source,
+            scheduled_at=sched_ts,
+            keep_rendered_for_review=keep_rendered_for_review,
+        )
+        print(
+            f"[Scheduled #{total_pending}] {Path(upload_parts[0]['file_path']).name} -> "
+            f"{_format_retry_time(sched_ts)}"
+        )
+        return upload_parts[0]["file_path"]
+
     # If a daily limit cooldown is already active, queue right away without wasting API quota
     queue_state = _read_queue_state()
     if not force_upload and _is_limit_cooldown_active(queue_state):
         limit_reason = queue_state.get("limit_reason", "uploadLimitExceeded")
         _, total_pending = _enqueue_upload_job(
-            original_video_to_move, upload_parts, [], limit_reason, temp_trimmed_source=temp_trimmed_source
+            original_video_to_move, upload_parts, [], limit_reason, temp_trimmed_source=temp_trimmed_source,
+            keep_rendered_for_review=keep_rendered_for_review,
         )
         notify(
             f"⏳ Queued for Auto-Upload (#{total_pending})",
@@ -4301,9 +4468,14 @@ if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description="Quake Live / Arena FPS YouTube Shorts Uploader")
     parser.add_argument("video", nargs="?", default=None, help="Path to video file")
-    parser.add_argument("--process-queue", action="store_true", help="Upload pending queued clips whose retry window is due")
+    parser.add_argument("--process-queue", action="store_true", help="Upload pending queued clips whose scheduled time and cooldown are due")
     parser.add_argument("--queue-status", action="store_true", help="Display pending upload queue status")
     parser.add_argument("--force-queue", "--force-upload", dest="force_queue", action="store_true", help="Ignore cooldown backoff when uploading or draining queue")
+    parser.add_argument("--ignore-schedule", action="store_true", help="Process future-scheduled queued items immediately")
+    parser.add_argument("--queue-only", action="store_true", help="Render and enqueue clip without uploading immediately")
+    parser.add_argument("--schedule-at", default=None, help="Schedule upload at ISO datetime or Unix epoch timestamp")
+    parser.add_argument("--output-short", default=None, help="Write rendered Short MP4 to this exact file path")
+    parser.add_argument("--review", action="store_true", help="Keep rendered Short and original in place for review until uploaded, then delete Short and archive original")
     parser.add_argument("--enemy", default=None, help="Enemy player name(s)")
     parser.add_argument("--weapon", default=None, help="Weapon used")
     parser.add_argument("--feat", default=None, help="Special feat / highlight")
@@ -4336,9 +4508,16 @@ if __name__ == "__main__":
         print_queue_status()
         sys.exit(0)
     if args.process_queue:
-        sys.exit(process_upload_queue(force=args.force_queue))
+        sys.exit(process_upload_queue(force=args.force_queue, ignore_schedule=args.ignore_schedule))
     if not args.video:
         parser.error("the following arguments are required: video (or use --process-queue / --queue-status)")
+
+    sched_at = None
+    if args.schedule_at:
+        try:
+            sched_at = float(args.schedule_at)
+        except ValueError:
+            sched_at = datetime.fromisoformat(args.schedule_at).timestamp()
 
     upload_video(
         video_path=args.video,
@@ -4361,4 +4540,8 @@ if __name__ == "__main__":
         action_audio=args.action_audio,
         start_time=args.start_time,
         force_upload=args.force_queue,
+        output_short_path=args.output_short,
+        schedule_at=sched_at,
+        queue_only=args.queue_only,
+        keep_rendered_for_review=args.review,
     )

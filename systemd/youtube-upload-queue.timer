@@ -3,7 +3,7 @@ Description=Timer for Arena Shorts YouTube Queued Uploader
 
 [Timer]
 OnBootSec=2min
-OnCalendar=*:00/30
+OnCalendar=*:00/5
 OnCalendar=*-*-* 03:05:00
 OnCalendar=*-*-* 04:05:00
 Persistent=true

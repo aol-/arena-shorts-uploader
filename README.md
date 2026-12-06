@@ -6,9 +6,9 @@ AI-assisted YouTube Shorts formatter, gameplay highlight analyzer, NVENC montage
 
 - **`shorts_uploader.py`**:
   - Single-pass HUD timeline analyzer (`RapidOCR` with angle classification disabled + `OpenCV`) featuring local Quake `pak00.pk3` medal/weapon template matching (discovered dynamically when present), row-grouped killfeed parsing, `Tab`/Match-Summary scoreboard gating, pre-clip state filtering, damage cooldown deduplication, and HSV-accurate chat extraction (`^1`–`^8`).
-  - Renders 1440x2560 @ 60fps vertical Shorts with optional HUD overlays, frame-exact climax slow-motion (`0.25x`) and smoothstep combat zoom, dynamic `atempo`/SFX alignment, audio loudness normalization (`-15 LUFS`), and respawn/death/chime tail trimming (with mid-round `Tab`-peek guard) via NVIDIA NVENC (`h264_nvenc`).
+  - Renders 1440x2560 @ 60fps vertical Shorts with optional HUD overlays, per-clip varied slow-motion pacing (`0.25x`) and smoothstep combat zoom, dynamic `atempo`/SFX alignment, audio loudness normalization (`-15 LUFS`), and respawn/death/chime tail trimming (with mid-round `Tab`-peek guard) via NVIDIA NVENC (`h264_nvenc`).
   - Queries live Steam A2S server metadata (`map`, `mode`, `server_name`) dynamically from `repconfig.cfg` or running process.
-  - Persistent queue (`--process-queue`, `--queue-status`) catches YouTube `uploadLimitExceeded` / `quotaExceeded`, stages clips into `exported/queued/`, and drains FIFO automatically once slots reopen without exhausting API quota.
+  - Persistent queue (`--process-queue`, `--queue-status`, `--schedule-at`, `--queue-only`, `--output-short`, `--review`) catches YouTube `uploadLimitExceeded` / `quotaExceeded`, supports scheduled review-mode Shorts (deleting rendered files cleanly once uploaded while archiving originals to `uploaded/`), and drains FIFO automatically every 5 minutes without exhausting API quota.
 - **`montage_builder.py`**:
   - Consolidates all un-montaged clips from `uploaded/` into a smooth NVENC `xfade`/`acrossfade` montage, trimming post-death tail footage and ducking/mixing background music.
 
