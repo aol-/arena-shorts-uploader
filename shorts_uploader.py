@@ -3626,12 +3626,23 @@ def _archive_uploaded_sources(
                 if not extra_raw:
                     continue
                 extra_p = Path(extra_raw).resolve()
+                if not extra_p.is_file() and extra_p.parent.name not in ("queued", "uploaded"):
+                    q_cand = extra_p.parent / "queued" / extra_p.name
+                    if q_cand.is_file():
+                        extra_p = q_cand.resolve()
                 if extra_p.is_file():
-                    extra_base = extra_p.parent.parent if extra_p.parent.name in ("queued", "uploaded") else extra_p.parent
+                    prev_parent = extra_p.parent
+                    extra_base = prev_parent.parent if prev_parent.name in ("queued", "uploaded") else prev_parent
                     extra_up = Path(final_uploaded_dir) if final_uploaded_dir else (extra_base / "uploaded")
-                    if extra_p.parent != extra_up:
+                    if prev_parent != extra_up:
                         dest_moved_path = _safe_move_to_uploaded(extra_p, extra_up)
                         print(f"Archived constituent clip to uploaded folder: {dest_moved_path}")
+                        if prev_parent.name == "queued" and prev_parent.is_dir():
+                            try:
+                                if not any(prev_parent.iterdir()):
+                                    prev_parent.rmdir()
+                            except OSError:
+                                pass
 
         candidate = None
         for raw in (queued_source_path, source_video_path):
@@ -3746,6 +3757,25 @@ def _enqueue_upload_job(
                 shutil.move(str(orig_path), str(queued_source))
                 print(f"[Queue] Moved source clip -> {queued_source}")
 
+        staged_source_paths = None
+        if source_video_paths:
+            staged_source_paths = []
+            for raw_sp in source_video_paths:
+                if not raw_sp:
+                    continue
+                sp = Path(raw_sp).resolve()
+                if sp.is_file() and sp.parent.name not in ("queued", "uploaded") and sp != orig_path:
+                    q_dir = sp.parent / "queued"
+                    q_dir.mkdir(parents=True, exist_ok=True)
+                    dst_sp = q_dir / sp.name
+                    shutil.move(str(sp), str(dst_sp))
+                    print(f"[Queue] Staged compilation source clip -> {dst_sp}")
+                    staged_source_paths.append(str(dst_sp))
+                elif not sp.is_file() and sp.parent.name not in ("queued", "uploaded") and (sp.parent / "queued" / sp.name).is_file():
+                    staged_source_paths.append(str((sp.parent / "queued" / sp.name).resolve()))
+                else:
+                    staged_source_paths.append(str(sp))
+
         moved_files = {}
         persisted_parts = []
         for idx, spec in enumerate(pending_specs):
@@ -3797,7 +3827,7 @@ def _enqueue_upload_job(
             "reason": reason,
             "attempts": 0 if scheduled_at else 1,
             "source_video_path": str(orig_path),
-            "source_video_paths": [str(Path(p).resolve()) for p in source_video_paths] if source_video_paths else None,
+            "source_video_paths": staged_source_paths,
             "queued_source_path": str(queued_source) if queued_source else None,
             "final_uploaded_dir": str(final_uploaded_dir),
             "shorts_archive_dir": str(shorts_archive_dir),
@@ -4074,8 +4104,33 @@ def process_upload_queue(force: bool = False, ignore_schedule: bool = False) -> 
 
                 if not media_path or not os.path.exists(media_path):
                     if review_mode and part.get("keep_in_place"):
+                        # Restore any staged compilation sources from queued/ back to exported/ if unused by other jobs
+                        other_refs = set()
+                        for _, o_dir, o_job in _get_pending_job_dirs():
+                            if o_dir == job_dir:
+                                continue
+                            for o_sp in (o_job.get("source_video_paths") or []):
+                                if o_sp:
+                                    other_refs.add(str(Path(o_sp).resolve()))
+                        restored_n = 0
+                        for sp_raw in (job.get("source_video_paths") or []):
+                            if not sp_raw:
+                                continue
+                            sp_p = Path(sp_raw).resolve()
+                            if str(sp_p) in other_refs:
+                                continue
+                            if sp_p.is_file() and sp_p.parent.name == "queued":
+                                restore_dst = sp_p.parent.parent / sp_p.name
+                                if not restore_dst.exists():
+                                    shutil.move(str(sp_p), str(restore_dst))
+                                    restored_n += 1
+                                try:
+                                    if sp_p.parent.is_dir() and not any(sp_p.parent.iterdir()):
+                                        sp_p.parent.rmdir()
+                                except OSError:
+                                    pass
                         _log_queue(
-                            f"[Queue Cancelled] Review Short missing/removed by user ({Path(media_path).name if media_path else job_dir.name}); leaving original untouched."
+                            f"[Queue Cancelled] Review Short missing/removed by user ({Path(media_path).name if media_path else job_dir.name}); restored {restored_n} staged source clip(s) to exported/."
                         )
                         _cleanup_temp_files([part.get("thumb_path")])
                         shutil.rmtree(job_dir, ignore_errors=True)
