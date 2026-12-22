@@ -104,15 +104,13 @@ def ensure_music_track(selected_music=None):
     if selected_music and os.path.isfile(selected_music):
         return selected_music
 
-    # Check local music directory
+    # Check local music directory (rotate pure-instrumental tracks; skip tracks with spoken-word intros by default)
+    spoken_intro_skip = {"cru_l_t_-_krull.mp3"}
     music_files = sorted(list(MUSIC_DIR.glob("*.mp3")) + list(MUSIC_DIR.glob("*.wav")) + list(MUSIC_DIR.glob("*.ogg")))
     if music_files:
-        # Prefer configured or featured track, Nectarine Demoscene Radio high-rated tracks, then curated tracks
-        for pref in ["Cru_L_T_-_Krull.mp3", "Dubmood_Paradox_Crackchip_2.mp3", "Traven_Orange_Juice_Theme.mp3", "Raving_Energy.mp3", "Volatile_Reaction.mp3", "Future_Gladiator.mp3"]:
-            p = MUSIC_DIR / pref
-            if p.exists():
-                return str(p)
-        return str(random.choice(music_files))
+        instrumental_files = [p for p in music_files if p.name.lower() not in spoken_intro_skip]
+        pool = instrumental_files if instrumental_files else music_files
+        return str(random.choice(pool))
 
     # Attempt to download curated royalty-free techno tracks
     print("Downloading royalty-free background techno track...")

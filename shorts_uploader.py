@@ -2037,6 +2037,18 @@ def generate_chat_subtitles(video_path: str, max_duration: float = None, player_
         if not events:
             return None
 
+        # Prevent libass vertical stacking from climbing into the gameplay viewport:
+        # cap concurrent active dialogues to at most 2 at any instant.
+        capped_events = []
+        for s_t, e_t, txt in events:
+            active_idxs = [i for i, (cs, ce, _) in enumerate(capped_events) if ce > s_t + 0.02]
+            while len(active_idxs) >= 2:
+                oldest_i = active_idxs.pop(0)
+                os_t, oe_t, otxt = capped_events[oldest_i]
+                capped_events[oldest_i] = (os_t, max(os_t + 0.4, s_t), otxt)
+            capped_events.append((s_t, e_t, txt))
+        events = capped_events
+
         def format_ass_time(sec: float) -> str:
             h = int(sec // 3600)
             m = int((sec % 3600) // 60)
@@ -2051,15 +2063,15 @@ def generate_chat_subtitles(video_path: str, max_duration: float = None, player_
             "",
             "[V4+ Styles]",
             "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
-            "Style: Chat, Noto Sans, 84, &H00FFFFFF, &H000000FF, &H00000000, &H80000000, 1, 0, 0, 0, 100, 100, 0, 0, 1, 3, 3, 1, 60, 60, 240, 1",
+            "Style: Chat, Noto Sans, 56, &H00FFFFFF, &H000000FF, &H00000000, &H80000000, 1, 0, 0, 0, 100, 100, 0, 0, 1, 2.5, 2, 1, 60, 60, 225, 1",
             "",
             "[Events]",
             "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"
         ]
 
         for s_t, e_t, raw_val in events:
-            ass_formatted = format_quake_text_to_ass(raw_val, max_line_len=26)
-            ass_lines.append(f"Dialogue: 0, {format_ass_time(s_t)}, {format_ass_time(e_t)}, Chat, , 60, 60, 240, , {ass_formatted}")
+            ass_formatted = format_quake_text_to_ass(raw_val, max_line_len=36)
+            ass_lines.append(f"Dialogue: 0, {format_ass_time(s_t)}, {format_ass_time(e_t)}, Chat, , 60, 60, 225, , {ass_formatted}")
 
         ass_path = f"/tmp/shorts_chat_{int(time.time() * 1000)}.ass"
         with open(ass_path, "w", encoding="utf-8") as f:
@@ -2385,6 +2397,11 @@ def detect_action_climax_window(video_path: str, max_duration: float = None, pla
         dedup_damages = tl.get("damage_events", [])
         death_events = tl.get("death_events", [])
 
+        FRAG_MEDALS = {
+            "medal_midair", "medal_excellent", "medal_perforated", "medal_headshot",
+            "medal_combokill", "medal_gauntlet", "medal_firstfrag", "medal_rampage",
+            "medal_revenge", "medal_quadgod",
+        }
         MEDAL_WEIGHTS = {
             "medal_midair": 240,
             "medal_excellent": 230,
@@ -2460,7 +2477,7 @@ def detect_action_climax_window(video_path: str, max_duration: float = None, pla
             if any(abs(c["t"] - tm) <= 1.1 for c in candidates):
                 continue
             sc = 150.0 + MEDAL_WEIGHTS.get(mk, 80) * 0.7 + tm * 1.5
-            candidates.append({"score": sc, "t": tm, "paired_start": None, "weapon": "", "is_frag": False, "has_medal": True})
+            candidates.append({"score": sc, "t": tm, "paired_start": None, "weapon": "", "is_frag": (mk in FRAG_MEDALS), "has_medal": True})
 
         # 3. Score standalone high-damage events (e.g. 400 dmg nade, direct 100 rocket without kill)
         for td, dval, _, _ in dedup_damages:
@@ -2501,18 +2518,18 @@ def detect_action_climax_window(video_path: str, max_duration: float = None, pla
             if near_w:
                 wep_climax = near_w.most_common(1)[0][0]
 
-        # Per-clip varied, shorter slow-motion timing (errs shorter so slow-mo stays snappy & varied)
+        # Per-clip varied, snappy slow-motion timing focused cleanly on the frag moment
         rng = random.Random(f"{Path(video_path).name}|{dur:.3f}|{t_impact:.3f}")
         is_projectile = any(k in (wep_climax or "").lower() for k in ("rocket", "grenade", "plasma", "bfg"))
-        pre_pad = rng.uniform(0.28, 0.40) if is_projectile else rng.uniform(0.20, 0.30)
-        post_pad = rng.uniform(0.32, 0.49)
+        pre_pad = rng.uniform(0.22, 0.32) if is_projectile else rng.uniform(0.16, 0.25)
+        post_pad = rng.uniform(0.24, 0.36)
 
         if winner["paired_start"] is not None:
-            pre_lead = rng.uniform(0.20, 0.29)
-            max_paired_span = rng.uniform(0.95, 1.24)
+            pre_lead = rng.uniform(0.16, 0.24)
+            max_paired_span = rng.uniform(0.82, 1.08)
             anchor_end_t = max(t_impact, winner["t"])
             t_start = max(0.30, winner["paired_start"] - pre_lead)
-            t_end = min(limit_time - 0.35, anchor_end_t + rng.uniform(0.30, 0.44))
+            t_end = min(limit_time - 0.35, anchor_end_t + rng.uniform(0.24, 0.36))
             if (t_end - t_start) > max_paired_span:
                 t_start = max(0.30, t_end - max_paired_span)
             if t_impact < t_start + 0.12:
@@ -2525,12 +2542,12 @@ def detect_action_climax_window(video_path: str, max_duration: float = None, pla
                 t_end = min(t_end, limit_time - 0.50)
 
         if t_end <= t_start + 0.42:
-            min_span = rng.uniform(0.54, 0.76)
+            min_span = rng.uniform(0.48, 0.68)
             t_start = max(0.25, min(t_start, limit_time - (min_span + 0.15)))
             t_end = min(limit_time - 0.15, t_start + min_span)
 
         if return_details:
-            return t_start, t_end, cx, cy, best_score, t_impact
+            return t_start, t_end, cx, cy, best_score, t_impact, bool(winner.get("is_frag", False))
         return t_start, t_end, cx, cy, best_score
     except Exception as e:
         print(f"Action climax detection notice: {e}")
@@ -2610,7 +2627,8 @@ def render_action_slowmo_short(
     enable_zoom: bool = True,
     enable_emojis: bool = True,
     enable_audio_sfx: bool = True,
-    action_climax_window: tuple = None
+    action_climax_window: tuple = None,
+    zoom_scale: float = 0.78
 ) -> bool:
     try:
         import cv2
@@ -2634,6 +2652,7 @@ def render_action_slowmo_short(
             cap.release()
             return False
 
+        is_frag = bool(climax_data[6]) if len(climax_data) >= 7 else True
         if len(climax_data) >= 6:
             t_start, t_end, cx, cy, score, t_impact = climax_data[:6]
         else:
@@ -2658,56 +2677,104 @@ def render_action_slowmo_short(
 
         repeat_factor = max(2, int(round(1.0 / max(0.1, slowmo_speed))))
 
-        # Crop parameters
-        std_w = int(h / 2) # 720
-        std_h = int(h * 8 / 9) # 1280
+        # 9:16 master canvas with scaled-back 8:7 wide gameplay viewport (1440x1260 at y=540..1800)
+        out_w, out_h = 1440, 2560
+        vp_w, vp_h, vp_y = 1440, 1260, 540
+
+        std_h = min(h, int(round(h * 1288 / 1440))) if include_hud else h
+        std_w = min(w, int(round(std_h * vp_w / vp_h)))
+        std_h = int(round(std_w * vp_h / vp_w))
         std_x = (w - std_w) // 2
         std_y = 0
 
-        if enable_zoom:
-            zoom_w = int(std_w * 0.75) # 540
-            zoom_h = int(zoom_w * 16 / 9) # 960
-            zoom_x = max(0, min(w - zoom_w, cx - zoom_w // 2))
-            zoom_y = max(0, min(h - zoom_h, cy - zoom_h // 2))
+        should_zoom = bool(enable_zoom and is_frag)
+        if should_zoom:
+            z_sc = max(0.65, min(0.95, float(zoom_scale)))
+            zoom_w = max(320, min(std_w, int(round(std_w * z_sc))))
+            zoom_h = max(280, min(std_h, int(round(zoom_w * vp_h / vp_w))))
+            zoom_cx = max(zoom_w // 2, min(w - zoom_w // 2, int(cx)))
+            zoom_cy = max(zoom_h // 2, min(std_h - zoom_h // 2, int(cy)))
         else:
-            zoom_w, zoom_h, zoom_x, zoom_y = std_w, std_h, std_x, std_y
+            zoom_w, zoom_h = std_w, std_h
+            zoom_cx = std_x + std_w // 2
+            zoom_cy = std_y + std_h // 2
 
-        zoom_cx = zoom_x + zoom_w // 2
-        zoom_cy = zoom_y + zoom_h // 2
-
-        out_w, out_h = 1440, 2560
         temp_raw_video = f"/tmp/slowmo_raw_{int(time.time()*1000)}.mp4"
         fourcc = cv2.VideoWriter_fourcc(*'mp4v')
         writer = cv2.VideoWriter(temp_raw_video, fourcc, fps, (out_w, out_h))
 
         meta = get_action_excitement_metadata(weapon, feat, title)
-        banner_img = None
-        emoji_imgs = []
+        top_ov_bgr = None
+        top_ov_alpha = None
+        top_ov_h = 510
         if enable_emojis:
             try:
-                banner_img = Image.new("RGBA", (1200, 220), (0, 0, 0, 0))
+                ov_img = Image.new("RGBA", (out_w, top_ov_h), (0, 0, 0, 0))
+                banner_img = Image.new("RGBA", (1160, 200), (0, 0, 0, 0))
                 bdraw = ImageDraw.Draw(banner_img)
-                bdraw.rounded_rectangle([(10, 10), (1190, 210)], radius=30, fill=(0, 0, 0, 190), outline=(255, 50, 50, 240), width=6)
-                tfont = ImageFont.truetype("/usr/share/fonts/noto/NotoSans-Bold.ttf", 68)
-                bdraw.text((600, 75), meta["banner_main"], font=tfont, fill=(255, 230, 40), anchor="mm")
-                sfont = ImageFont.truetype("/usr/share/fonts/noto/NotoSans-Bold.ttf", 46)
-                bdraw.text((600, 150), meta["banner_sub"], font=sfont, fill=(255, 80, 80), anchor="mm")
+                bdraw.rounded_rectangle([(8, 8), (1152, 192)], radius=28, fill=(10, 10, 14, 210), outline=(255, 55, 55, 245), width=6)
+                tfont = ImageFont.truetype("/usr/share/fonts/noto/NotoSans-Bold.ttf", 64)
+                bdraw.text((580, 68), meta["banner_main"], font=tfont, fill=(255, 230, 40), anchor="mm")
+                sfont = ImageFont.truetype("/usr/share/fonts/noto/NotoSans-Bold.ttf", 42)
+                bdraw.text((580, 138), meta["banner_sub"], font=sfont, fill=(255, 95, 95), anchor="mm")
+                ov_img.paste(banner_img, ((out_w - 1160) // 2, 120), banner_img)
 
-                for em in meta["emojis"][:3]:
-                    em_img = render_emoji_image(em, size=220)
+                em_imgs = []
+                for em in meta["emojis"][:2]:
+                    em_img = render_emoji_image(em, size=136)
                     if em_img:
-                        emoji_imgs.append(em_img)
+                        em_imgs.append(em_img)
+                if len(em_imgs) >= 1:
+                    ov_img.paste(em_imgs[0], (340, 355), em_imgs[0])
+                if len(em_imgs) >= 2:
+                    ov_img.paste(em_imgs[1], (out_w - 340 - 136, 355), em_imgs[1])
+
+                ov_arr = np.array(ov_img)
+                top_ov_bgr = cv2.cvtColor(ov_arr[:, :, :3], cv2.COLOR_RGB2BGR).astype(np.float32)
+                top_ov_alpha = (ov_arr[:, :, 3:4].astype(np.float32)) / 255.0
             except Exception as e:
                 print(f"Banner/emoji render notice: {e}")
+
+        def _compose_frame(src_frame, vp_crop, border_bgr, show_top_scores: bool, show_climax_banner: bool):
+            small = cv2.resize(src_frame, (90, 160), interpolation=cv2.INTER_AREA)
+            small = cv2.GaussianBlur(small, (15, 15), 0)
+            small = ((small.astype(np.uint16) * 88) >> 8).astype(np.uint8)
+            canvas = cv2.resize(small, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
+
+            interp = cv2.INTER_AREA if vp_crop.shape[1] >= vp_w else cv2.INTER_LANCZOS4
+            vp_scaled = cv2.resize(vp_crop, (vp_w, vp_h), interpolation=interp)
+            canvas[vp_y:vp_y + vp_h, 0:out_w] = vp_scaled
+            canvas[vp_y - 2:vp_y, :] = border_bgr
+            canvas[vp_y + vp_h:vp_y + vp_h + 2, :] = border_bgr
+
+            if show_climax_banner and top_ov_bgr is not None:
+                roi = canvas[0:top_ov_h, 0:out_w].astype(np.float32)
+                blended = roi * (1.0 - top_ov_alpha) + top_ov_bgr * top_ov_alpha
+                canvas[0:top_ov_h, 0:out_w] = blended.astype(np.uint8)
+            elif include_hud and show_top_scores:
+                top_crop = src_frame[int(12*h/1440):int(134*h/1440), int(16*w/2560):int(565*w/2560)]
+                top_scaled = cv2.resize(top_crop, (810, int(122 * 810 / 549)), interpolation=cv2.INTER_LANCZOS4)
+                th, tw, _ = top_scaled.shape
+                canvas[175:175+th, (out_w-tw)//2:(out_w-tw)//2+tw] = top_scaled
+
+            if include_hud:
+                bot_crop = src_frame[int(1290*h/1440):int(1435*h/1440), int(700*w/2560):int(1860*w/2560)]
+                bot_scaled = cv2.resize(bot_crop, (1400, int(145 * 1400 / 1160)), interpolation=cv2.INTER_LANCZOS4)
+                bh, bw, _ = bot_scaled.shape
+                canvas[2350:2350+bh, (out_w-bw)//2:(out_w-bw)//2+bw] = bot_scaled
+
+            return canvas
 
         cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
         frame_idx = 0
         last_action_frame = None
         has_aftermath = (f_end < f_limit - int(fps * 0.25))
-        rng_r = random.Random(f"{Path(video_path).name}|{f_start}|{f_end}")
         impact_frac = (t_impact - t_a_start) / max(0.05, (t_a_end - t_a_start))
-        zoom_in_end = min(0.38, max(0.18, impact_frac * rng_r.uniform(0.62, 0.80)))
-        zoom_out_start = rng_r.uniform(0.80, 0.88)
+        in_start = max(0.0, impact_frac - 0.34)
+        in_peak = max(in_start + 0.12, impact_frac - 0.04)
+        out_start = min(0.80, max(in_peak + 0.10, impact_frac + 0.22))
+        border_normal = np.array([85, 75, 75], dtype=np.uint8)
+        border_climax = np.array([70, 70, 235], dtype=np.uint8)
 
         while True:
             ret, frame = cap.read()
@@ -2715,77 +2782,49 @@ def render_action_slowmo_short(
                 break
 
             if frame_idx < f_start:
-                # 1. Buildup at normal 1.0x speed with HUD
+                # 1. Buildup at normal 1.0x speed, wide 57.5% FOV, zero zoom
                 cropped = frame[std_y:std_y + std_h, std_x:std_x + std_w]
-                scaled = cv2.resize(cropped, (out_w, out_h), interpolation=cv2.INTER_LANCZOS4)
-
-                if include_hud:
-                    top_crop = frame[int(10*h/1440):int(140*h/1440), 0:int(1000*w/2560)]
-                    top_scaled = cv2.resize(top_crop, (1200, int(130 * 1200 / 1000)))
-                    th, tw, _ = top_scaled.shape
-                    scaled[60:60+th, (out_w-tw)//2:(out_w-tw)//2+tw] = top_scaled
-
-                    bot_crop = frame[int(1290*h/1440):int(1435*h/1440), int(700*w/2560):int(1860*w/2560)]
-                    bot_scaled = cv2.resize(bot_crop, (1400, int(145 * 1400 / 1160)))
-                    bh, bw, _ = bot_scaled.shape
-                    scaled[out_h-bh-30:out_h-30, (out_w-bw)//2:(out_w-bw)//2+bw] = bot_scaled
-
+                scaled = _compose_frame(frame, cropped, border_normal, show_top_scores=True, show_climax_banner=False)
                 writer.write(scaled)
 
             elif frame_idx <= f_end:
-                # 2. Action climax slow-mo zoom with varied smooth ease-in/ease-out, emojis & highlight banner
+                # 2. Action climax slow-mo with frag-only modest 1.28x smooth pulse zoom
                 progress = (frame_idx - f_start) / float(max(1, f_end - f_start))
-                if progress < zoom_in_end:
-                    z_amt = progress / zoom_in_end
-                elif progress > zoom_out_start and has_aftermath:
-                    z_amt = max(0.0, (1.0 - progress) / max(0.05, 1.0 - zoom_out_start))
+                if should_zoom:
+                    if progress <= in_start:
+                        z_amt = 0.0
+                    elif progress < in_peak:
+                        z_amt = (progress - in_start) / max(0.01, in_peak - in_start)
+                    elif progress <= out_start:
+                        z_amt = 1.0
+                    else:
+                        z_amt = max(0.0, (1.0 - progress) / max(0.05, 1.0 - out_start))
+                    z_amt = z_amt * z_amt * (3.0 - 2.0 * z_amt)
                 else:
-                    z_amt = 1.0
-                # Smoothstep easing
-                z_amt = z_amt * z_amt * (3.0 - 2.0 * z_amt)
+                    z_amt = 0.0
 
-                cur_w = int(std_w + (zoom_w - std_w) * z_amt)
-                cur_h = int(cur_w * 16 / 9)
-                cur_cx = int(std_x + std_w // 2 + (zoom_cx - (std_x + std_w // 2)) * z_amt)
-                cur_cy = int(std_y + std_h // 2 + (zoom_cy - (std_y + std_h // 2)) * z_amt)
+                cur_w = int(round(std_w + (zoom_w - std_w) * z_amt))
+                cur_h = int(round(cur_w * vp_h / vp_w))
+                cur_cx = int(round(std_x + std_w / 2.0 + (zoom_cx - (std_x + std_w / 2.0)) * z_amt))
+                cur_cy = int(round(std_y + std_h / 2.0 + (zoom_cy - (std_y + std_h / 2.0)) * z_amt))
 
                 x1 = max(0, min(w - cur_w, cur_cx - cur_w // 2))
-                y1 = max(0, min(h - cur_h, cur_cy - cur_h // 2))
+                y1 = max(0, min(std_h - cur_h, cur_cy - cur_h // 2))
                 cropped = frame[y1:y1 + cur_h, x1:x1 + cur_w]
-                scaled = cv2.resize(cropped, (out_w, out_h), interpolation=cv2.INTER_LANCZOS4)
-
-                if enable_emojis and banner_img:
-                    pil_frame = Image.fromarray(cv2.cvtColor(scaled, cv2.COLOR_BGR2RGB))
-                    pil_frame.paste(banner_img, ((out_w - 1200) // 2, 45), banner_img)
-                    offset_y = int(np.sin(progress * np.pi * 3) * 25)
-                    if len(emoji_imgs) >= 1:
-                        pil_frame.paste(emoji_imgs[0], (80, 1100 + offset_y), emoji_imgs[0])
-                    if len(emoji_imgs) >= 2:
-                        pil_frame.paste(emoji_imgs[1], (out_w - 80 - 220, 1100 - offset_y), emoji_imgs[1])
-                    if len(emoji_imgs) >= 3:
-                        pil_frame.paste(emoji_imgs[2], ((out_w - 220) // 2, 1920), emoji_imgs[2])
-                    scaled = cv2.cvtColor(np.array(pil_frame), cv2.COLOR_RGB2BGR)
+                scaled = _compose_frame(
+                    frame, cropped, border_climax if should_zoom else border_normal,
+                    show_top_scores=(top_ov_bgr is None),
+                    show_climax_banner=(top_ov_bgr is not None),
+                )
 
                 last_action_frame = scaled
                 for _ in range(repeat_factor):
                     writer.write(scaled)
 
             else:
-                # 3. Aftermath at 1.0x normal speed showing round conclusion & chat reactions
+                # 3. Aftermath at 1.0x normal speed, wide 57.5% FOV, zero zoom
                 cropped = frame[std_y:std_y + std_h, std_x:std_x + std_w]
-                scaled = cv2.resize(cropped, (out_w, out_h), interpolation=cv2.INTER_LANCZOS4)
-
-                if include_hud:
-                    top_crop = frame[int(10*h/1440):int(140*h/1440), 0:int(1000*w/2560)]
-                    top_scaled = cv2.resize(top_crop, (1200, int(130 * 1200 / 1000)))
-                    th, tw, _ = top_scaled.shape
-                    scaled[60:60+th, (out_w-tw)//2:(out_w-tw)//2+tw] = top_scaled
-
-                    bot_crop = frame[int(1290*h/1440):int(1435*h/1440), int(700*w/2560):int(1860*w/2560)]
-                    bot_scaled = cv2.resize(bot_crop, (1400, int(145 * 1400 / 1160)))
-                    bh, bw, _ = bot_scaled.shape
-                    scaled[out_h-bh-30:out_h-30, (out_w-bw)//2:(out_w-bw)//2+bw] = bot_scaled
-
+                scaled = _compose_frame(frame, cropped, border_normal, show_top_scores=True, show_climax_banner=False)
                 writer.write(scaled)
 
             frame_idx += 1
@@ -2905,7 +2944,7 @@ def render_action_slowmo_short(
                     pass
 
         if res.returncode == 0 and os.path.exists(output_path) and os.path.getsize(output_path) > 1000:
-            print(f"[Action Slow-Mo] Rendered enhanced short ({t_a_start:.2f}s -> {t_a_end:.2f}s @ {repeat_factor}x slow-mo, impact={t_impact_clamped:.2f}s, VO={Path(meta['vo_path']).stem}).")
+            print(f"[Action Slow-Mo] Rendered enhanced short ({t_a_start:.2f}s -> {t_a_end:.2f}s @ {repeat_factor}x slow-mo, impact={t_impact_clamped:.2f}s, zoom={should_zoom}, VO={Path(meta['vo_path']).stem}).")
             return True
 
         return False
@@ -2914,19 +2953,18 @@ def render_action_slowmo_short(
         print(f"Action slow-mo render notice on {video_path}: {e}")
         return False
 
-def convert_to_shorts_format(video_path: str, output_path: str = None, style: str = "crop", max_duration: float = None, subtitles_ass_path: str = None, include_hud: bool = True, target_lufs: float = -15.0, true_peak: float = -1.5, weapon: str = "", feat: str = "", custom_title: str = "", enable_action_slowmo: bool = True, slowmo_speed: float = 0.25, enable_zoom: bool = True, enable_emojis: bool = True, enable_audio_sfx: bool = True, action_climax_window: tuple = None) -> str:
+def convert_to_shorts_format(video_path: str, output_path: str = None, style: str = "crop", max_duration: float = None, subtitles_ass_path: str = None, include_hud: bool = True, target_lufs: float = -15.0, true_peak: float = -1.5, weapon: str = "", feat: str = "", custom_title: str = "", enable_action_slowmo: bool = True, slowmo_speed: float = 0.25, enable_zoom: bool = True, enable_emojis: bool = True, enable_audio_sfx: bool = True, action_climax_window: tuple = None, zoom_scale: float = 0.78) -> str:
     """
     Converts 16:9 gameplay footage into 9:16 vertical YouTube Shorts format.
     Style B ('crop'):
-      - 1440x2560 (2K Vertical @ 60FPS) master encode.
-      - Automatically detects action climax, adds dynamic zoom, deep slow-motion,
-        fitting surprise/weapon emojis, and iconic Quake announcer excitement audio.
-      - Lanczos upscaling with unsharp-mask edge sharpening.
-      - Encoded via NVENC Preset P7 High Quality at 45-60 Mbps.
-      - Overlays full Health/Armor HUD at bottom & live Red/Blue scores up top (when include_hud=True).
+      - 1440x2560 (2K Vertical @ 60FPS) master encode with scaled-back 1440x1260 (8:7) wide gameplay viewport
+        over a darkened blurred ambient backdrop so normal gameplay preserves ~57.5% horizontal FOV.
+      - Automatically detects action climax, adds frag-only modest 1.28x smooth pulse zoom, deep slow-motion,
+        clean top-band highlight banner/emojis, and iconic Quake announcer excitement audio.
+      - Encoded via NVENC High Quality with centered top scores & full bottom Health/Armor HUD overlays (when include_hud=True).
       - Forces YouTube to allocate premium high-bitrate VP09/AV01 1440p codecs.
     Trims before respawn countdown or player death if max_duration is specified.
-    Displays left-side chat/announcement text at bottom if subtitles_ass_path is specified.
+    Displays left-side chat/announcement text in the bottom band if subtitles_ass_path is specified.
     """
     if not output_path:
         p = Path(video_path)
@@ -2949,7 +2987,8 @@ def convert_to_shorts_format(video_path: str, output_path: str = None, style: st
             enable_zoom=enable_zoom,
             enable_emojis=enable_emojis,
             enable_audio_sfx=enable_audio_sfx,
-            action_climax_window=action_climax_window
+            action_climax_window=action_climax_window,
+            zoom_scale=zoom_scale,
         )
         if success and os.path.exists(output_path) and os.path.getsize(output_path) > 1000:
             return output_path
@@ -2968,11 +3007,15 @@ def convert_to_shorts_format(video_path: str, output_path: str = None, style: st
     if style == "crop":
         if include_hud:
             filter_complex = (
-                "[0:v]crop=ih/2:ih*8/9:(iw-ow)/2:0,scale=1440:2560:flags=bicubic,setsar=1[base];"
-                "[0:v]crop=1000*iw/2560:130*ih/1440:0:10*ih/1440,scale=1200:-1,format=rgba,lumakey=threshold=0.20:tolerance=0.15:softness=0.1,setsar=1[top_scores];"
+                "[0:v]scale=90:160:force_original_aspect_ratio=increase,crop=90:160,gblur=sigma=4,"
+                "eq=brightness=-0.25:contrast=0.85,scale=1440:2560:flags=bilinear,setsar=1[bg];"
+                "[0:v]crop='min(iw,trunc(ih*1288/1440*1440/1260/2)*2)':'trunc(ih*1288/1440/2)*2':'(iw-ow)/2':0,"
+                "scale=1440:1260:flags=lanczos,setsar=1[vp];"
+                "[0:v]crop=549*iw/2560:122*ih/1440:16*iw/2560:12*ih/1440,scale=810:-1,setsar=1[top_scores];"
                 "[0:v]crop=1160*iw/2560:145*ih/1440:700*iw/2560:1290*ih/1440,scale=1400:-1,setsar=1[bottom_hud];"
-                "[base][top_scores]overlay=(W-w)/2:60[v1];"
-                f"[v1][bottom_hud]overlay=(W-w)/2:H-h-25{ass_filter}"
+                "[bg][vp]overlay=0:540[v0];"
+                "[v0][top_scores]overlay=(W-w)/2:175[v1];"
+                f"[v1][bottom_hud]overlay=(W-w)/2:2350{ass_filter}"
             )
             cmd_nvenc = [
                 "ffmpeg", "-y",
@@ -3002,13 +3045,19 @@ def convert_to_shorts_format(video_path: str, output_path: str = None, style: st
                 output_path
             ]
         else:
-            vf = f"crop=ih*9/16:ih:(iw-ow)/2:0,scale=1440:2560:flags=bicubic,setsar=1{ass_filter}"
+            filter_complex = (
+                "[0:v]scale=90:160:force_original_aspect_ratio=increase,crop=90:160,gblur=sigma=4,"
+                "eq=brightness=-0.25:contrast=0.85,scale=1440:2560:flags=bilinear,setsar=1[bg];"
+                "[0:v]crop='min(iw,trunc(ih*1440/1260/2)*2)':ih:'(iw-ow)/2':0,"
+                "scale=1440:1260:flags=lanczos,setsar=1[vp];"
+                f"[bg][vp]overlay=0:540{ass_filter}"
+            )
             cmd_nvenc = [
                 "ffmpeg", "-y",
                 "-threads", "4",
                 "-i", video_path,
             ] + trim_args + [
-                "-vf", vf,
+                "-filter_complex", filter_complex,
                 "-c:v", "h264_nvenc",
                 "-preset", "p5",
                 "-tune", "hq",
@@ -3023,7 +3072,7 @@ def convert_to_shorts_format(video_path: str, output_path: str = None, style: st
                 "-threads", "4",
                 "-i", video_path,
             ] + trim_args + [
-                "-vf", vf,
+                "-filter_complex", filter_complex,
                 "-c:v", "libx264",
                 "-preset", "fast",
                 "-crf", "16",
