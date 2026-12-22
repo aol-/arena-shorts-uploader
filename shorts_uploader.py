@@ -3564,13 +3564,26 @@ def _archive_uploaded_sources(
     queued_source_path: str = None,
     shorts_archive_dir: str = None,
     final_uploaded_dir: str = None,
+    source_video_paths: list = None,
 ):
     """
-    Copies/moves the uploaded source clip safely into 'uploaded/' and any companion
+    Copies/moves the uploaded source clip(s) safely into 'uploaded/' and any companion
     *_Short.mp4 files into sibling '../shorts/'. Works from 'exported/' or 'exported/queued/'.
     """
     dest_moved_path = None
     try:
+        if source_video_paths:
+            for extra_raw in source_video_paths:
+                if not extra_raw:
+                    continue
+                extra_p = Path(extra_raw).resolve()
+                if extra_p.is_file():
+                    extra_base = extra_p.parent.parent if extra_p.parent.name in ("queued", "uploaded") else extra_p.parent
+                    extra_up = Path(final_uploaded_dir) if final_uploaded_dir else (extra_base / "uploaded")
+                    if extra_p.parent != extra_up:
+                        dest_moved_path = _safe_move_to_uploaded(extra_p, extra_up)
+                        print(f"Archived constituent clip to uploaded folder: {dest_moved_path}")
+
         candidate = None
         for raw in (queued_source_path, source_video_path):
             if raw:
@@ -3650,18 +3663,21 @@ def _enqueue_upload_job(
     temp_trimmed_source: str = None,
     scheduled_at: float = None,
     keep_rendered_for_review: bool = False,
+    source_video_paths: list = None,
+    final_uploaded_dir_override: str = None,
+    shorts_archive_dir_override: str = None,
 ) -> tuple:
     """
     Persists pre-rendered Short/Widescreen media, thumbnail, and metadata under
     ~/.config/youtube-upload/queue/. When `keep_rendered_for_review=True`, leaves
-    the rendered review Short and original clip untouched in their folder until
+    the rendered review Short and original clip(s) untouched in their folder until
     the scheduled upload finishes.
     """
     orig_path = Path(original_video_path).resolve()
     orig_parent_name = orig_path.parent.name
     base_export_dir = orig_path.parent.parent if orig_parent_name in ("queued", "uploaded") else orig_path.parent
-    final_uploaded_dir = base_export_dir / "uploaded"
-    shorts_archive_dir = base_export_dir.parent / "shorts"
+    final_uploaded_dir = Path(final_uploaded_dir_override) if final_uploaded_dir_override else (base_export_dir / "uploaded")
+    shorts_archive_dir = Path(shorts_archive_dir_override) if shorts_archive_dir_override else (base_export_dir.parent / "shorts")
     safe_stem = re.sub(r'[^\w\-]', '_', orig_path.stem)[:48] or "clip"
     job_id = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{os.getpid()}_{safe_stem}"
     job_dir = QUEUE_DIR / job_id
@@ -3732,6 +3748,7 @@ def _enqueue_upload_job(
             "reason": reason,
             "attempts": 0 if scheduled_at else 1,
             "source_video_path": str(orig_path),
+            "source_video_paths": [str(Path(p).resolve()) for p in source_video_paths] if source_video_paths else None,
             "queued_source_path": str(queued_source) if queued_source else None,
             "final_uploaded_dir": str(final_uploaded_dir),
             "shorts_archive_dir": str(shorts_archive_dir),
@@ -4062,6 +4079,7 @@ def process_upload_queue(force: bool = False, ignore_schedule: bool = False) -> 
                             queued_source_path=job.get("queued_source_path"),
                             shorts_archive_dir=job.get("shorts_archive_dir"),
                             final_uploaded_dir=job.get("final_uploaded_dir"),
+                            source_video_paths=job.get("source_video_paths"),
                         )
                         job["_archived_dest"] = str(dest_moved) if dest_moved else None
                     if part.get("delete_media_on_done"):
@@ -4093,6 +4111,7 @@ def process_upload_queue(force: bool = False, ignore_schedule: bool = False) -> 
                 queued_source_path=job.get("queued_source_path"),
                 shorts_archive_dir=job.get("shorts_archive_dir"),
                 final_uploaded_dir=job.get("final_uploaded_dir"),
+                source_video_paths=job.get("source_video_paths"),
             )
             shutil.rmtree(job_dir, ignore_errors=True)
             _notify_upload_success(uploaded_links, dest_moved, last_privacy, from_queue=True)
