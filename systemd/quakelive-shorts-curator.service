@@ -1,0 +1,12 @@
+[Unit]
+Description=Arena Shorts 2-Week Clip Curator & 3-Clip Montage Auto-Compiler
+After=default.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/shorts_curator.py
+Nice=19
+IOSchedulingClass=idle
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
+Environment=PYTHONUNBUFFERED=1
+TimeoutStartSec=3600

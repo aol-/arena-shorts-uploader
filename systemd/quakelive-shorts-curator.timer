@@ -1,0 +1,10 @@
+[Unit]
+Description=Hourly Timer for Arena Shorts 2-Week Clip Curator & Auto-Compiler
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
