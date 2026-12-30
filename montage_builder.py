@@ -44,10 +44,9 @@ from pathlib import Path
 # Paths
 DEFAULT_EXPORT_DIR = Path(os.environ.get("STEAM_EXPORT_DIR", str(Path.home() / "Videos/SteamClips")))
 DEFAULT_UPLOADED_DIR = DEFAULT_EXPORT_DIR / "uploaded"
-CONFIG_DIR = Path.home() / ".config/youtube-upload"
+CONFIG_DIR = Path(os.environ.get("ARENA_SHORTS_CONFIG_DIR", str(Path.home() / ".config/youtube-upload"))).expanduser()
 CONFIG_FILE = CONFIG_DIR / "config.json"
 MUSIC_DIR = CONFIG_DIR / "music"
-MUSIC_DIR.mkdir(parents=True, exist_ok=True)
 
 CURATED_TRACKS = [
     ("Raving_Energy.mp3", "https://incompetech.com/music/royalty-free/mp3-royaltyfree/Raving%20Energy.mp3"),
@@ -103,6 +102,8 @@ def ensure_music_track(selected_music=None):
     """
     if selected_music and os.path.isfile(selected_music):
         return selected_music
+
+    MUSIC_DIR.mkdir(parents=True, exist_ok=True)
 
     # Check local music directory (rotate pure-instrumental tracks; skip tracks with spoken-word intros by default)
     spoken_intro_skip = {"cru_l_t_-_krull.mp3"}

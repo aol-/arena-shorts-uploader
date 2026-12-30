@@ -54,8 +54,10 @@ import argparse
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 import fcntl
+import hashlib
 import importlib.util
 import json
+import math
 from pathlib import Path
 import re
 import shutil
@@ -64,12 +66,15 @@ import tempfile
 import time
 import zipfile
 
-CONFIG_DIR = Path.home() / ".config/youtube-upload"
+VERSION = "1.8.0"
+CONFIG_DIR = Path(os.environ.get("ARENA_SHORTS_CONFIG_DIR", str(Path.home() / ".config/youtube-upload"))).expanduser()
 STATE_FILE_DEFAULT = CONFIG_DIR / "curator_state.json"
 LOCK_FILE = CONFIG_DIR / ".curator.lock"
 MUSIC_DIR = CONFIG_DIR / "music"
 PK3_MUSIC_DIR = MUSIC_DIR / "quake_pk3"
 SPOKEN_INTRO_SKIP = {"cru_l_t_-_krull.mp3"}
+DEFAULT_DEDUP_WINDOW_DAYS = 30.0
+DEFAULT_DEDUP_MAX_HAMMING = 6.0
 
 PK3_INSTRUMENTAL_TRACKS = [
     "music/sonic1.ogg",
@@ -192,25 +197,310 @@ def discover_export_dir(explicit: str = None) -> Path:
 
 
 def load_uploader_module():
-    candidates = [
-        Path.home() / ".local/bin/youtube-upload-tool.py",
+    candidates = []
+    env_path = os.environ.get("ARENA_SHORTS_UPLOADER_PATH")
+    if env_path:
+        candidates.append(Path(env_path).expanduser())
+    candidates.extend([
         Path(__file__).resolve().parent / "shorts_uploader.py",
         Path.home() / ".local/bin/shorts_uploader.py",
-    ]
+        Path.home() / ".local/bin/youtube-upload-tool.py",
+    ])
     for cand in candidates:
         if cand.is_file():
             spec = importlib.util.spec_from_file_location("arena_shorts_uploader", str(cand))
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
             return mod
-    raise FileNotFoundError("Could not locate youtube-upload-tool.py or shorts_uploader.py")
+    raise FileNotFoundError("Could not locate shorts_uploader.py or youtube-upload-tool.py")
 
 
 def write_json_atomic(path: Path, data: dict):
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(f".tmp.{os.getpid()}")
-    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    os.replace(str(tmp), str(path))
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{time.monotonic_ns()}")
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(data, indent=2) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(str(tmp), str(path))
+    except Exception:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def compute_clip_content_hash(path: Path, chunk_size: int = 65536) -> str:
+    """
+    Fast deterministic SHA-256 media fingerprint over file size + head/middle/tail windows
+    (hashes entire file when size <= 3 * chunk_size).
+    """
+    p = Path(path)
+    size = p.stat().st_size
+    h = hashlib.sha256()
+    h.update(f"size:{size}:".encode("ascii"))
+    with open(p, "rb") as fh:
+        if size <= chunk_size * 3:
+            h.update(fh.read())
+        else:
+            h.update(fh.read(chunk_size))
+            mid_offset = max(0, (size // 2) - (chunk_size // 2))
+            fh.seek(mid_offset)
+            h.update(fh.read(chunk_size))
+            fh.seek(max(0, size - chunk_size))
+            h.update(fh.read(chunk_size))
+    return h.hexdigest()
+
+
+def compute_dhash_from_gray_9x8(pixels: bytes) -> str:
+    """Compute a 64-bit horizontal difference hash (dHash) from 72 raw 9x8 grayscale bytes."""
+    if len(pixels) < 72:
+        raise ValueError(f"Expected 72 grayscale bytes for 9x8 dHash, got {len(pixels)}")
+    bits = 0
+    for row in range(8):
+        base = row * 9
+        for col in range(8):
+            bits = (bits << 1) | (1 if pixels[base + col] > pixels[base + col + 1] else 0)
+    return f"{bits:016x}"
+
+
+def compute_clip_perceptual_hash(
+    path: Path,
+    duration: float | None = None,
+    sample_fractions: tuple[float, ...] = (0.2, 0.5, 0.8),
+) -> list[str]:
+    """
+    Compute 64-bit visual dHash fingerprints across representative frame offsets.
+    Uses OpenCV when installed, with a zero-dependency FFmpeg rawvideo gray8 fallback.
+    Returns [] cleanly if frames cannot be decoded.
+    """
+    p = Path(path)
+    if not p.is_file() or p.stat().st_size == 0:
+        return []
+
+    hashes: list[str] = []
+    # Fast path: OpenCV if available
+    try:
+        import cv2
+        cap = cv2.VideoCapture(str(p))
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        if total_frames > 0:
+            for frac in sample_fractions:
+                f_idx = max(0, min(total_frames - 1, int(round(total_frames * frac))))
+                cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    continue
+                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                small = cv2.resize(gray, (9, 8), interpolation=cv2.INTER_AREA)
+                hashes.append(compute_dhash_from_gray_9x8(small.tobytes()))
+        cap.release()
+        if hashes:
+            return hashes
+    except Exception:
+        pass
+
+    # Fallback: FFmpeg 9x8 gray8 extraction
+    if not shutil.which("ffmpeg"):
+        return []
+    dur = duration
+    if dur is None or dur <= 0:
+        try:
+            dur = get_stream_safe_duration(str(p))
+        except Exception:
+            dur = 0.0
+    if dur <= 0:
+        return []
+
+    for frac in sample_fractions:
+        ts = max(0.0, min(max(0.0, dur - 0.05), dur * frac))
+        try:
+            raw = subprocess.check_output(
+                [
+                    "ffmpeg", "-v", "error",
+                    "-ss", f"{ts:.3f}",
+                    "-i", str(p),
+                    "-frames:v", "1",
+                    "-vf", "scale=9:8:flags=area,format=gray",
+                    "-f", "rawvideo",
+                    "-",
+                ],
+                stderr=subprocess.DEVNULL,
+                timeout=8,
+            )
+            if len(raw) >= 72:
+                hashes.append(compute_dhash_from_gray_9x8(raw[:72]))
+        except Exception:
+            continue
+    return hashes
+
+
+def perceptual_hash_distance(hashes_a: list[str] | None, hashes_b: list[str] | None) -> float | None:
+    """Return average per-frame 64-bit Hamming distance (0..64) across paired dHashes."""
+    if not hashes_a or not hashes_b:
+        return None
+    n = min(len(hashes_a), len(hashes_b))
+    if n == 0:
+        return None
+    total = 0
+    for ha, hb in zip(hashes_a[:n], hashes_b[:n]):
+        try:
+            total += (int(ha, 16) ^ int(hb, 16)).bit_count()
+        except (ValueError, TypeError):
+            return None
+    return round(total / n, 3)
+
+
+def prune_dedup_history(
+    dedup_history: list[dict],
+    window_days: float = DEFAULT_DEDUP_WINDOW_DAYS,
+    now_ts: float | None = None,
+    max_entries: int = 500,
+) -> list[dict]:
+    """Keep rolling duplicate history entries within `window_days` (capped at `max_entries`)."""
+    now = now_ts if now_ts is not None else time.time()
+    cutoff = now - max(0.0, float(window_days)) * 86400.0
+    kept = [
+        e for e in (dedup_history or [])
+        if isinstance(e, dict) and float(e.get("ts") or 0.0) >= cutoff
+    ]
+    return kept[-max_entries:]
+
+
+def apply_rolling_duplicate_guard(
+    clips_map: dict[str, dict],
+    dedup_history: list[dict],
+    included: set[str],
+    window_days: float = DEFAULT_DEDUP_WINDOW_DAYS,
+    max_hamming: float = DEFAULT_DEDUP_MAX_HAMMING,
+    duration_tolerance_sec: float = 2.5,
+    now_ts: float | None = None,
+) -> tuple[list[dict], list[dict], list[dict]]:
+    """
+    Filter curated clips through a rolling content-hash and perceptual-dHash duplicate guard.
+    Checks against both historical compiled/uploaded entries in `dedup_history` (within `window_days`)
+    and earlier higher-scoring canonical clips in the current batch.
+    Force-included filenames (`included`) bypass duplicate suppression.
+    Returns `(kept_curated, duplicate_clips, pruned_history)`.
+    """
+    history = prune_dedup_history(dedup_history, window_days=window_days, now_ts=now_ts)
+    curated_candidates = [
+        c for c in clips_map.values()
+        if c.get("status") in ("curated", "duplicate")
+    ]
+    # Re-evaluate deterministically: highest score first, then chronological filename
+    curated_candidates.sort(key=lambda c: (-int(c.get("score", 0)), c["filename"]))
+
+    seen_content: dict[str, dict] = {}
+    seen_perceptual: list[dict] = []
+    for h_entry in history:
+        ch = h_entry.get("content_hash")
+        if ch and ch not in seen_content:
+            seen_content[ch] = h_entry
+        if h_entry.get("perceptual_hashes"):
+            seen_perceptual.append(h_entry)
+
+    kept: list[dict] = []
+    duplicates: list[dict] = []
+
+    for clip in curated_candidates:
+        fname = clip["filename"]
+        # Clear any stale duplicate annotation before re-evaluating
+        clip.pop("duplicate_of", None)
+        clip.pop("duplicate_kind", None)
+        clip.pop("duplicate_distance", None)
+
+        if fname in included:
+            clip["status"] = "curated"
+            clip["review_reason"] = ""
+            kept.append(clip)
+            continue
+
+        ch = clip.get("content_hash") or ""
+        ph = clip.get("perceptual_hashes") or []
+        dur = float(clip.get("raw_dur") or clip.get("cut_end") or 0.0)
+
+        match_name = None
+        match_kind = None
+        match_dist = 0.0
+
+        if ch and ch in seen_content:
+            match_name = seen_content[ch].get("filename") or "prior_clip"
+            match_kind = "content_hash"
+            match_dist = 0.0
+        elif ph:
+            best_dist = None
+            best_ref = None
+            for ref in seen_perceptual:
+                ref_dur = float(ref.get("raw_dur") or ref.get("cut_end") or 0.0)
+                if dur > 0 and ref_dur > 0 and abs(dur - ref_dur) > duration_tolerance_sec:
+                    continue
+                dist = perceptual_hash_distance(ph, ref.get("perceptual_hashes"))
+                if dist is not None and dist <= max_hamming:
+                    if best_dist is None or dist < best_dist:
+                        best_dist = dist
+                        best_ref = ref
+            if best_ref is not None and best_dist is not None:
+                match_name = best_ref.get("filename") or "prior_clip"
+                match_kind = "perceptual_hash"
+                match_dist = best_dist
+
+        if match_name is not None:
+            clip["status"] = "duplicate"
+            clip["duplicate_of"] = match_name
+            clip["duplicate_kind"] = match_kind
+            clip["duplicate_distance"] = match_dist
+            if match_kind == "content_hash":
+                clip["review_reason"] = f"Duplicate content hash matching {match_name}"
+            else:
+                clip["review_reason"] = f"Perceptual duplicate (Hamming d={match_dist:.1f}) matching {match_name}"
+            duplicates.append(clip)
+        else:
+            clip["status"] = "curated"
+            clip["review_reason"] = ""
+            kept.append(clip)
+            ref_rec = {
+                "filename": fname,
+                "content_hash": ch,
+                "perceptual_hashes": ph,
+                "raw_dur": dur,
+            }
+            if ch:
+                seen_content[ch] = ref_rec
+            if ph:
+                seen_perceptual.append(ref_rec)
+
+    duplicates.sort(key=lambda c: c["filename"])
+    return kept, duplicates, history
+
+
+def record_compiled_dedup_entries(
+    state: dict,
+    compiled_clips: list[dict],
+    window_days: float = DEFAULT_DEDUP_WINDOW_DAYS,
+    now_ts: float | None = None,
+) -> None:
+    """Append compiled clip fingerprints into the rolling dedup history."""
+    now = now_ts if now_ts is not None else time.time()
+    history = prune_dedup_history(state.get("dedup_history") or [], window_days=window_days, now_ts=now)
+    iso = datetime.fromtimestamp(now).astimezone().isoformat()
+    for c in compiled_clips:
+        if not isinstance(c, dict):
+            continue
+        if not c.get("content_hash") and not c.get("perceptual_hashes"):
+            continue
+        history.append({
+            "ts": now,
+            "iso": iso,
+            "filename": c.get("filename", ""),
+            "content_hash": c.get("content_hash", ""),
+            "perceptual_hashes": c.get("perceptual_hashes") or [],
+            "raw_dur": float(c.get("raw_dur") or c.get("cut_end") or 0.0),
+        })
+    state["dedup_history"] = prune_dedup_history(history, window_days=window_days, now_ts=now)
 
 
 def load_state(state_path: Path, collection_days: float, init_start_iso: str = None) -> dict:
@@ -241,7 +531,9 @@ def load_state(state_path: Path, collection_days: float, init_start_iso: str = N
     state.setdefault("clips", {})
     state.setdefault("proposed_shorts", [])
     state.setdefault("holding_pool", [])
+    state.setdefault("duplicate_clips", [])
     state.setdefault("manual_review_clips", [])
+    state.setdefault("dedup_history", [])
     state.setdefault("compiled_batches", [])
     return state
 
@@ -274,32 +566,33 @@ def get_stream_safe_duration(path: str) -> float:
     return fmt_d
 
 
-def ensure_bgm_pool(yt, state: dict) -> list[dict]:
+def ensure_bgm_pool(yt, state: dict, allow_mutate: bool = True) -> list[dict]:
     """
     Maintains a permanent pure-instrumental BGM pool combining ~/.config/youtube-upload/music/
     and extracted official Quake Live pak00.pk3 arena tracks (excluding spoken-intro tracks),
     alternating electronic tracks with Quake OST tracks and caching energetic RMS drop offsets.
     """
-    MUSIC_DIR.mkdir(parents=True, exist_ok=True)
-    pk3_path = getattr(yt, "QUAKE_PK3_PATH", None)
-    if pk3_path and Path(pk3_path).is_file():
-        PK3_MUSIC_DIR.mkdir(parents=True, exist_ok=True)
-        try:
-            with zipfile.ZipFile(pk3_path, "r") as zf:
-                names = set(zf.namelist())
-                for rel in PK3_INSTRUMENTAL_TRACKS:
-                    if rel in names:
-                        dest = PK3_MUSIC_DIR / Path(rel).name
-                        if not dest.is_file() or dest.stat().st_size < 10000:
-                            dest.write_bytes(zf.read(rel))
-        except Exception as e:
-            print(f"[BGM notice] Could not sync pk3 music tracks: {e}", flush=True)
+    if allow_mutate:
+        MUSIC_DIR.mkdir(parents=True, exist_ok=True)
+        pk3_path = getattr(yt, "QUAKE_PK3_PATH", None)
+        if pk3_path and Path(pk3_path).is_file():
+            PK3_MUSIC_DIR.mkdir(parents=True, exist_ok=True)
+            try:
+                with zipfile.ZipFile(pk3_path, "r") as zf:
+                    names = set(zf.namelist())
+                    for rel in PK3_INSTRUMENTAL_TRACKS:
+                        if rel in names:
+                            dest = PK3_MUSIC_DIR / Path(rel).name
+                            if not dest.is_file() or dest.stat().st_size < 10000:
+                                dest.write_bytes(zf.read(rel))
+            except Exception as e:
+                print(f"[BGM notice] Could not sync pk3 music tracks: {e}", flush=True)
 
     ext_tracks = sorted(
         p for p in MUSIC_DIR.iterdir()
         if p.is_file() and p.suffix.lower() in (".mp3", ".ogg", ".wav")
         and p.name.lower() not in SPOKEN_INTRO_SKIP
-    )
+    ) if MUSIC_DIR.is_dir() else []
     pk3_tracks = sorted(
         p for p in PK3_MUSIC_DIR.iterdir()
         if p.is_file() and p.suffix.lower() in (".ogg", ".mp3", ".wav")
@@ -320,13 +613,17 @@ def ensure_bgm_pool(yt, state: dict) -> list[dict]:
         key = str(p)
         cached = offsets.get(key)
         st_size = p.stat().st_size
-        if not cached or cached.get("size") != st_size:
+        if cached and cached.get("size") == st_size:
+            start_sec = float(cached["start_sec"])
+        elif allow_mutate:
             start_sec = _compute_peak_rms_start(p)
             offsets[key] = {"size": st_size, "start_sec": start_sec}
+        else:
+            start_sec = float(cached.get("start_sec", 12.0)) if cached else 12.0
         pool.append({
             "path": str(p),
             "name": p.name,
-            "start_sec": float(offsets[key]["start_sec"]),
+            "start_sec": start_sec,
         })
     return pool
 
@@ -408,11 +705,18 @@ def _classify_theme(weapon: str, feat: str, medals: list[str], frag_count: int, 
 
 def analyze_and_curate_clip(clip_path: Path, yt, player_name: str, excluded: set[str], included: set[str]) -> dict:
     st = clip_path.stat()
+    content_hash = ""
+    try:
+        content_hash = compute_clip_content_hash(clip_path)
+    except OSError:
+        pass
     base = {
         "filename": clip_path.name,
         "path": str(clip_path),
         "size": st.st_size,
         "mtime": round(st.st_mtime, 3),
+        "content_hash": content_hash,
+        "perceptual_hashes": [],
         "analyzed_iso": datetime.now().astimezone().isoformat(),
     }
 
@@ -452,11 +756,27 @@ def analyze_and_curate_clip(clip_path: Path, yt, player_name: str, excluded: set
         }
 
     src = str(clip_path)
-    has_cut, cut_t, total_d, cut_reason = yt.detect_clip_cut_point(
-        src, player_name=player_name, cutoff_delay=1.2, check_chime=True, check_ocr=True
-    )
-    if total_d <= 0.0:
-        total_d = get_stream_safe_duration(src)
+    try:
+        has_cut, cut_t, total_d, cut_reason = yt.detect_clip_cut_point(
+            src, player_name=player_name, cutoff_delay=1.2, check_chime=True, check_ocr=True
+        )
+        if total_d <= 0.0:
+            total_d = get_stream_safe_duration(src)
+    except Exception as exc:
+        return {
+            **base,
+            "status": "manual_review",
+            "review_reason": f"Unreadable or corrupt media ({type(exc).__name__})",
+            "raw_dur": 0.0,
+            "cut_end": 0.0,
+            "score": 0,
+            "frag_count": 0,
+            "medals": [],
+            "weapon": "",
+            "feat": "",
+            "enemy": "",
+            "theme": "arena_triple_play",
+        }
     cut_end = cut_t if (has_cut and 0.5 < cut_t < total_d - 0.1) else total_d
 
     if clip_path.name not in included and (total_d < 3.2 or cut_end < 2.8):
@@ -476,9 +796,25 @@ def analyze_and_curate_clip(clip_path: Path, yt, player_name: str, excluded: set
             "theme": "arena_triple_play",
         }
 
-    tl = yt.analyze_video_timeline(src, player_name=player_name, max_duration=cut_end)
-    info = yt.analyze_video_gameplay(src, player_name=player_name, max_duration=cut_end)
-    climax = yt.detect_action_climax_window(src, max_duration=cut_end, player_name=player_name, return_details=True)
+    try:
+        tl = yt.analyze_video_timeline(src, player_name=player_name, max_duration=cut_end)
+        info = yt.analyze_video_gameplay(src, player_name=player_name, max_duration=cut_end)
+        climax = yt.detect_action_climax_window(src, max_duration=cut_end, player_name=player_name, return_details=True)
+    except Exception as exc:
+        return {
+            **base,
+            "status": "manual_review",
+            "review_reason": f"Analysis failed on media ({type(exc).__name__})",
+            "raw_dur": round(total_d, 3),
+            "cut_end": round(cut_end, 3),
+            "score": 0,
+            "frag_count": 0,
+            "medals": [],
+            "weapon": "",
+            "feat": "",
+            "enemy": "",
+            "theme": "arena_triple_play",
+        }
 
     frag_onsets = [fo for fo in tl.get("frag_onsets", []) if fo.get("source") != "preclip"]
     frag_count = len(frag_onsets)
@@ -502,9 +838,11 @@ def analyze_and_curate_clip(clip_path: Path, yt, player_name: str, excluded: set
     theme = _classify_theme(weapon, feat, medals, frag_count, cut_reason)
     status = "curated" if is_standout else "manual_review"
     review_reason = "" if is_standout else "No confirmed player frag or combat medal (kept for manual review)"
+    perceptual_hashes = compute_clip_perceptual_hash(clip_path, duration=total_d) if is_standout else []
 
     return {
         **base,
+        "perceptual_hashes": perceptual_hashes,
         "status": status,
         "review_reason": review_reason,
         "raw_dur": round(total_d, 3),
@@ -1006,6 +1344,7 @@ def compile_and_schedule_proposals(
             "category_id": cat_id,
             "privacy": privacy,
             "delete_media_on_done": True,
+            "content_hash": compute_clip_content_hash(p) if p.is_file() else "",
         }]
         _, total_pending = yt._enqueue_upload_job(
             str(p),
@@ -1054,6 +1393,7 @@ def write_proposition_markdown(
     pending_jobs = yt._get_pending_job_dirs()
     proposals = state.get("proposed_shorts", [])
     holding = state.get("holding_pool", [])
+    duplicates = state.get("duplicate_clips", [])
     manual_rev = state.get("manual_review_clips", [])
     batches = state.get("compiled_batches", [])
 
@@ -1065,7 +1405,7 @@ def write_proposition_markdown(
         f"- **Collection Window**: `{start_dt.strftime('%Y-%m-%d %H:%M %Z')}` → **`{target_dt.strftime('%Y-%m-%d %H:%M %Z')}`** (`{int(round(float(state.get('collection_days', 14))))}` days)",
         f"- **Current Phase**: {phase_str}",
         f"- **Active YouTube Upload Queue**: `{len(pending_jobs)}` scheduled Short(s) pending",
-        f"- **Current Exported Inventory**: `{len(proposals)}` proposed 3-clip Short(s) (`{len(proposals) * 3}` clips), `{len(holding)}` curated clip(s) waiting in holding pool, `{len(manual_rev)}` clip(s) held for manual review",
+        f"- **Current Exported Inventory**: `{len(proposals)}` proposed 3-clip Short(s) (`{len(proposals) * int(state.get('clips_per_short', 3))}` clips), `{len(holding)}` curated clip(s) waiting in holding pool, `{len(duplicates)}` duplicate-guarded clip(s), `{len(manual_rev)}` clip(s) held for manual review",
         "",
         "---",
         "",
@@ -1114,6 +1454,22 @@ def write_proposition_markdown(
             )
     lines.append("")
 
+    if duplicates:
+        lines.extend([
+            "---",
+            "",
+            "## Duplicate-Guarded Clips (Suppressed from Auto-Compilation)",
+            "",
+            "| Clip | Matched | Method | Reason |",
+            "|---|---|---|---|",
+        ])
+        for c in duplicates:
+            lines.append(
+                f"| [{c['filename']}](file://{c['path']}) | `{c.get('duplicate_of') or '-'}` | "
+                f"`{c.get('duplicate_kind') or '-'}` | {c.get('review_reason') or 'Duplicate'} |"
+            )
+        lines.append("")
+
     lines.extend([
         "---",
         "",
@@ -1148,17 +1504,131 @@ def write_proposition_markdown(
         "",
         "## Quick Controls",
         "",
-        "- **Check status**: `quakelive-shorts-curator.py --status`",
-        "- **Exclude a clip from auto-compilation**: `quakelive-shorts-curator.py --exclude <clip.mp4>` (or move/delete it from `exported/`)",
-        "- **Force-include a manual-review clip**: `quakelive-shorts-curator.py --include <clip.mp4>`",
-        "- **Compile & evenly schedule proposed 3-clip Shorts early**: `quakelive-shorts-curator.py --compile-now`",
+        "- **Check status**: `shorts_curator.py --status`",
+        "- **JSON dry-run curation preview**: `shorts_curator.py --dry-run --json`",
+        "- **Exclude a clip from auto-compilation**: `shorts_curator.py --exclude <clip.mp4>` (or move/delete it from `exported/`)",
+        "- **Force-include a manual-review clip**: `shorts_curator.py --include <clip.mp4>`",
+        "- **Compile & evenly schedule proposed 3-clip Shorts early**: `shorts_curator.py --compile-now`",
         "",
     ])
 
     out_md.parent.mkdir(parents=True, exist_ok=True)
-    tmp_md = out_md.with_suffix(".md.tmp")
-    tmp_md.write_text("\n".join(lines), encoding="utf-8")
+    tmp_md = out_md.with_name(f".{out_md.name}.tmp.{os.getpid()}")
+    with open(tmp_md, "w", encoding="utf-8") as mf:
+        mf.write("\n".join(lines))
+        mf.flush()
+        os.fsync(mf.fileno())
     os.replace(str(tmp_md), str(out_md))
+
+
+def build_curation_preview_report(
+    state: dict,
+    export_dir: Path,
+    shorts_out_dir: Path,
+    yt,
+    dry_run: bool = True,
+    now_dt: datetime | None = None,
+) -> dict:
+    """Build a structured JSON-serializable curation & schedule preview report."""
+    now = now_dt or datetime.now().astimezone()
+    start_dt = datetime.fromisoformat(state["collection_started_iso"])
+    target_dt = datetime.fromisoformat(state["auto_compile_after_iso"])
+    remaining_sec = max(0.0, (target_dt - now).total_seconds())
+
+    proposals = state.get("proposed_shorts", [])
+    holding = state.get("holding_pool", [])
+    duplicates = state.get("duplicate_clips", [])
+    manual_rev = state.get("manual_review_clips", [])
+    pending_jobs = yt._get_pending_job_dirs()
+    existing_max_sched = max((float(j.get("scheduled_at") or 0.0) for _, _, j in pending_jobs), default=0.0)
+
+    slots, interval_sec = compute_even_schedule(
+        len(proposals),
+        window_days=float(state.get("collection_days", 14.0)),
+        anchor_now=now,
+        existing_max_sched_ts=existing_max_sched if existing_max_sched > 0 else None,
+    )
+    slots_iso = [datetime.fromtimestamp(ts).astimezone().isoformat() for ts in slots]
+
+    proposal_summaries = []
+    for prop, sched_iso in zip(proposals, slots_iso):
+        proposal_summaries.append({
+            "proposal_index": prop["proposal_index"],
+            "theme": prop["theme"],
+            "theme_label": prop["theme_label"],
+            "title": prop["title"],
+            "weapon": prop["weapon"],
+            "feat": prop["feat"],
+            "enemy": prop["enemy"],
+            "combined_score": prop["combined_score"],
+            "total_frags": prop["total_frags"],
+            "bgm_name": prop["bgm_name"],
+            "bgm_start_sec": prop["bgm_start_sec"],
+            "predicted_schedule_iso": sched_iso,
+            "clips": [
+                {
+                    "filename": c["filename"],
+                    "score": c.get("score", 0),
+                    "frag_count": c.get("frag_count", 0),
+                    "weapon": c.get("weapon", ""),
+                    "enemy": c.get("enemy", ""),
+                    "theme": c.get("theme", ""),
+                    "content_hash": c.get("content_hash", ""),
+                }
+                for c in prop["clips"]
+            ],
+        })
+
+    clips_per_short = int(state.get("clips_per_short", 3))
+    return {
+        "schema_version": 1,
+        "tool": "shorts_curator",
+        "version": VERSION,
+        "dry_run": bool(dry_run),
+        "generated_iso": now.isoformat(),
+        "export_dir": str(export_dir),
+        "shorts_out_dir": str(shorts_out_dir),
+        "window": {
+            "collection_started_iso": state["collection_started_iso"],
+            "auto_compile_after_iso": state["auto_compile_after_iso"],
+            "collection_days": float(state.get("collection_days", 14.0)),
+            "window_due": remaining_sec <= 0.0,
+            "remaining_seconds": round(remaining_sec, 1),
+        },
+        "summary": {
+            "total_scanned": len(state.get("clips") or {}),
+            "curated_count": len(proposals) * clips_per_short + len(holding),
+            "proposed_shorts_count": len(proposals),
+            "holding_pool_count": len(holding),
+            "duplicate_count": len(duplicates),
+            "manual_review_count": len(manual_rev),
+            "pending_queue_count": len(pending_jobs),
+            "dedup_history_entries": len(state.get("dedup_history") or []),
+        },
+        "schedule_preview": {
+            "interval_hours": round(interval_sec / 3600.0, 2) if interval_sec else 0.0,
+            "slots_iso": slots_iso,
+        },
+        "proposed_shorts": proposal_summaries,
+        "holding_pool": [
+            {"filename": c["filename"], "theme": c.get("theme", ""), "score": c.get("score", 0), "frag_count": c.get("frag_count", 0)}
+            for c in holding
+        ],
+        "duplicates": [
+            {
+                "filename": c["filename"],
+                "duplicate_of": c.get("duplicate_of"),
+                "duplicate_kind": c.get("duplicate_kind"),
+                "duplicate_distance": c.get("duplicate_distance"),
+                "reason": c.get("review_reason", ""),
+            }
+            for c in duplicates
+        ],
+        "manual_review_clips": [
+            {"filename": c["filename"], "raw_dur": c.get("raw_dur", 0.0), "reason": c.get("review_reason", "")}
+            for c in manual_rev
+        ],
+    }
 
 
 def print_status(state: dict, export_dir: Path, shorts_out_dir: Path, yt):
@@ -1168,16 +1638,19 @@ def print_status(state: dict, export_dir: Path, shorts_out_dir: Path, yt):
     rem = target_dt - now
     proposals = state.get("proposed_shorts", [])
     holding = state.get("holding_pool", [])
+    duplicates = state.get("duplicate_clips", [])
     manual_rev = state.get("manual_review_clips", [])
     pending_jobs = yt._get_pending_job_dirs()
+    clips_per_short = int(state.get("clips_per_short", 3))
 
     print("=== Arena Shorts 2-Week Curator Status ===")
     print(f"Export dir         : {export_dir}")
     print(f"Proposition report : {shorts_out_dir / 'PROPOSED_COMPILATIONS.md'}")
     print(f"Collection started : {start_dt.strftime('%Y-%m-%d %H:%M %Z')}")
     print(f"Auto-compile after : {target_dt.strftime('%Y-%m-%d %H:%M %Z')} ({max(0, rem.days)}d {max(0, rem.seconds // 3600)}h remaining)" if rem.total_seconds() > 0 else f"Auto-compile after : {target_dt.strftime('%Y-%m-%d %H:%M %Z')} (DUE NOW)")
-    print(f"Proposed 3-clip    : {len(proposals)} Short(s) ({len(proposals) * 3} curated clips)")
-    print(f"Holding pool (<3)  : {len(holding)} curated clip(s)")
+    print(f"Proposed 3-clip    : {len(proposals)} Short(s) ({len(proposals) * clips_per_short} curated clips)")
+    print(f"Holding pool (<{clips_per_short})  : {len(holding)} curated clip(s)")
+    print(f"Duplicate guarded  : {len(duplicates)} clip(s) suppressed")
     print(f"Manual review      : {len(manual_rev)} clip(s) untouched in exported/")
     print(f"Active YT queue    : {len(pending_jobs)} pending upload(s)")
     for p in proposals:
@@ -1185,22 +1658,64 @@ def print_status(state: dict, export_dir: Path, shorts_out_dir: Path, yt):
         print(f"  [Proposed #{p['proposal_index']:02d}] {p['theme_label']} | BGM={p['bgm_name']} | clips=[{names}]")
 
 
-def main():
+def _finite_positive_float(raw: str) -> float:
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"Expected number, got {raw!r}") from exc
+    if not math.isfinite(val) or val <= 0.0:
+        raise argparse.ArgumentTypeError(f"Value must be finite and > 0, got {raw!r}")
+    return val
+
+
+def _finite_non_negative_float(raw: str) -> float:
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"Expected number, got {raw!r}") from exc
+    if not math.isfinite(val) or val < 0.0:
+        raise argparse.ArgumentTypeError(f"Value must be finite and >= 0, got {raw!r}")
+    return val
+
+
+def _hamming_threshold_float(raw: str) -> float:
+    val = _finite_non_negative_float(raw)
+    if val > 64.0:
+        raise argparse.ArgumentTypeError(f"Hamming threshold must be in [0, 64], got {raw!r}")
+    return val
+
+
+def _min_two_int(raw: str) -> int:
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"Expected integer, got {raw!r}") from exc
+    if val < 2:
+        raise argparse.ArgumentTypeError(f"Value must be >= 2, got {val}")
+    return val
+
+
+def main(argv: list[str] | None = None):
     parser = argparse.ArgumentParser(description="Autonomous 2-week Quake Live clip curator, 3-clip proposer & even-interval Short compiler")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     parser.add_argument("--export-dir", default=None, help="Exported clips directory (auto-discovered if omitted)")
     parser.add_argument("--shorts-out-dir", default=str(Path.home() / "Videos/Shorts"), help="Output directory for Shorts and PROPOSED_COMPILATIONS.md")
     parser.add_argument("--state-file", default=str(STATE_FILE_DEFAULT), help="Persistent JSON curator state path")
-    parser.add_argument("--collection-days", type=float, default=14.0, help="Collection window length in days before auto-compiling (default: 14)")
-    parser.add_argument("--clips-per-short", type=int, default=3, help="Clips combined per compiled Short (default: 3)")
+    parser.add_argument("--collection-days", type=_finite_positive_float, default=14.0, help="Collection window length in days before auto-compiling (default: 14)")
+    parser.add_argument("--clips-per-short", type=_min_two_int, default=3, help="Clips combined per compiled Short (default: 3)")
+    parser.add_argument("--dedup-window-days", type=_finite_non_negative_float, default=DEFAULT_DEDUP_WINDOW_DAYS, help="Rolling duplicate guard window in days (default: 30)")
+    parser.add_argument("--dedup-hamming-threshold", type=_hamming_threshold_float, default=DEFAULT_DEDUP_MAX_HAMMING, help="Max 64-bit dHash Hamming distance to treat two clips as perceptual duplicates (default: 6)")
     parser.add_argument("--init-start", default=None, help="Set/reset collection start ISO datetime (computes +collection-days target)")
     parser.add_argument("--curate-only", action="store_true", help="Analyze, curate, and update PROPOSED_COMPILATIONS.md without compiling")
+    parser.add_argument("--dry-run", action="store_true", help="Preview curation, deduplication, 3-clip grouping, and schedule without modifying state or rendering")
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable JSON curation/status/schedule report")
     parser.add_argument("--compile-now", action="store_true", help="Immediately compile and evenly schedule all proposed 3-clip Shorts")
     parser.add_argument("--dry-run-schedule", type=int, default=None, metavar="N", help="Print simulated even-interval upload schedule for N Shorts and exit")
     parser.add_argument("--exclude", action="append", default=[], help="Exclude clip filename(s) into manual_review")
     parser.add_argument("--include", action="append", default=[], help="Force-include clip filename(s) into curated pool")
     parser.add_argument("--status", action="store_true", help="Display curator status and proposed 3-clip Shorts")
     parser.add_argument("--allow-while-playing", action="store_true", help="Run even if Quake Live is active")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     yt = load_uploader_module()
 
@@ -1212,6 +1727,16 @@ def main():
             window_days=args.collection_days,
             existing_max_sched_ts=existing_max if existing_max > 0 else None,
         )
+        if args.as_json:
+            print(json.dumps({
+                "tool": "shorts_curator",
+                "version": VERSION,
+                "num_shorts": args.dry_run_schedule,
+                "window_days": float(args.collection_days),
+                "interval_hours": round(iv / 3600.0, 2) if iv else 0.0,
+                "slots_iso": [datetime.fromtimestamp(ts).astimezone().isoformat() for ts in slots],
+            }, indent=2))
+            return
         print(f"Dry-run even schedule for N={args.dry_run_schedule} Shorts over {args.collection_days:.0f} days: interval = {iv/3600.0:.2f} hours ({iv/86400.0:.2f} days)")
         for i, ts in enumerate(slots, 1):
             print(f"  #{i:02d} -> {datetime.fromtimestamp(ts).astimezone().strftime('%Y-%m-%d %I:%M %p %Z')}")
@@ -1222,23 +1747,19 @@ def main():
     state_path = Path(args.state_file).expanduser().resolve()
     prop_md = shorts_out_dir / "PROPOSED_COMPILATIONS.md"
 
-    if args.status and not args.exclude and not args.include and not args.init_start:
+    if args.status and not args.dry_run and not args.exclude and not args.include and not args.init_start:
         state = load_state(state_path, args.collection_days)
-        print_status(state, export_dir, shorts_out_dir, yt)
+        if args.as_json:
+            print(json.dumps(build_curation_preview_report(state, export_dir, shorts_out_dir, yt, dry_run=True), indent=2))
+        else:
+            print_status(state, export_dir, shorts_out_dir, yt)
         return
 
-    if not args.allow_while_playing and not args.status and is_game_running():
+    if not args.allow_while_playing and not args.status and not args.dry_run and is_game_running():
         print("[Curator] Quake Live is currently running — deferring curation/rendering to protect 250 FPS.", flush=True)
         return
 
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    with open(LOCK_FILE, "w") as lock_fh:
-        try:
-            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print("[Curator] Another curator instance is already running; exiting.", flush=True)
-            return
-
+    def _run_curation_body():
         state = load_state(state_path, args.collection_days, init_start_iso=args.init_start)
         state["collection_days"] = float(args.collection_days)
         state["clips_per_short"] = max(2, int(args.clips_per_short))
@@ -1256,7 +1777,7 @@ def main():
 
         config = yt.load_config()
         player_name = config.get("player_name", "Player")
-        bgm_pool = ensure_bgm_pool(yt, state)
+        bgm_pool = ensure_bgm_pool(yt, state, allow_mutate=not args.dry_run)
 
         # Scan top-level *.mp4 in export_dir
         current_files = {}
@@ -1267,7 +1788,7 @@ def main():
                     continue
                 current_files[p.name] = p
 
-        cached_clips = state.get("clips") or {}
+        cached_clips = dict(state.get("clips") or {})
         # Drop stale entries for clips already moved to queued/uploaded or deleted
         cached_clips = {k: v for k, v in cached_clips.items() if k in current_files}
 
@@ -1285,15 +1806,36 @@ def main():
                 and prev.get("mtime") == round(st.st_mtime, 3)
                 and not override_changed
             ):
+                # Backfill fast content hash & perceptual hashes if upgrading from pre-v1.8.0 cached state
+                if not prev.get("content_hash"):
+                    try:
+                        prev["content_hash"] = compute_clip_content_hash(cpath)
+                    except OSError:
+                        pass
+                if prev.get("status") in ("curated", "duplicate") and not prev.get("perceptual_hashes"):
+                    try:
+                        prev["perceptual_hashes"] = compute_clip_perceptual_hash(
+                            cpath, duration=float(prev.get("raw_dur") or 0.0) or None
+                        )
+                    except Exception:
+                        pass
                 continue
-            print(f"[Curator] Analyzing {fname}...", flush=True)
+            if not args.as_json:
+                print(f"[Curator] Analyzing {fname}...", flush=True)
             cached_clips[fname] = analyze_and_curate_clip(cpath, yt, player_name, excluded, included)
             newly_analyzed += 1
 
         state["clips"] = cached_clips
-        curated_clips = [c for c in cached_clips.values() if c.get("status") == "curated"]
+        curated_clips, duplicate_clips, pruned_dedup = apply_rolling_duplicate_guard(
+            cached_clips,
+            state.get("dedup_history") or [],
+            included=included,
+            window_days=args.dedup_window_days,
+            max_hamming=args.dedup_hamming_threshold,
+        )
+        state["dedup_history"] = pruned_dedup
         manual_review_clips = sorted(
-            [c for c in cached_clips.values() if c.get("status") != "curated"],
+            [c for c in cached_clips.values() if c.get("status") == "manual_review"],
             key=lambda c: c["filename"],
         )
 
@@ -1306,8 +1848,17 @@ def main():
         )
         state["proposed_shorts"] = proposals
         state["holding_pool"] = holding_pool
+        state["duplicate_clips"] = duplicate_clips
         state["manual_review_clips"] = manual_review_clips
         state["last_curated_iso"] = datetime.now().astimezone().isoformat()
+
+        if args.dry_run:
+            report = build_curation_preview_report(state, export_dir, shorts_out_dir, yt, dry_run=True)
+            if args.as_json:
+                print(json.dumps(report, indent=2))
+            else:
+                print_status(state, export_dir, shorts_out_dir, yt)
+            return
 
         write_json_atomic(state_path, state)
         write_proposition_markdown(prop_md, export_dir, state, yt)
@@ -1315,7 +1866,7 @@ def main():
         if newly_analyzed > 0:
             notify(
                 "🎬 Arena Clips Curated",
-                f"Analyzed {newly_analyzed} new clip(s).\nProposed 3-clip Shorts ready: {len(proposals)} | Holding: {len(holding_pool)} | Manual review: {len(manual_review_clips)}",
+                f"Analyzed {newly_analyzed} new clip(s).\nProposed 3-clip Shorts ready: {len(proposals)} | Holding: {len(holding_pool)} | Dupes: {len(duplicate_clips)} | Manual review: {len(manual_review_clips)}",
                 expire_ms=5000,
             )
 
@@ -1325,7 +1876,8 @@ def main():
         should_compile = (not args.curate_only) and (args.compile_now or now >= target_dt)
 
         if should_compile and proposals:
-            print(f"[Curator] 2-week window reached (or --compile-now): compiling {len(proposals)} three-clip Short(s)...", flush=True)
+            if not args.as_json:
+                print(f"[Curator] 2-week window reached (or --compile-now): compiling {len(proposals)} three-clip Short(s)...", flush=True)
             scheduled = compile_and_schedule_proposals(
                 proposals=proposals,
                 export_dir=export_dir,
@@ -1336,8 +1888,9 @@ def main():
                 window_days=float(state.get("collection_days", 14.0)),
             )
             if scheduled:
-                # Prune compiled source clips from cached state (they were staged to exported/queued/)
                 used_names = {cn for s in scheduled for cn in s["clips"]}
+                compiled_clip_records = [state["clips"][un] for un in used_names if un in state["clips"]]
+                record_compiled_dedup_entries(state, compiled_clip_records, window_days=args.dedup_window_days)
                 for un in used_names:
                     state["clips"].pop(un, None)
 
@@ -1350,10 +1903,17 @@ def main():
                 state["collection_started_iso"] = now.isoformat()
                 state["auto_compile_after_iso"] = (now + timedelta(days=float(state.get("collection_days", 14.0)))).isoformat()
 
-                # Refresh remaining proposals/holding/manual lists & report
-                rem_curated = [c for c in state["clips"].values() if c.get("status") == "curated"]
+                # Refresh remaining proposals/holding/duplicate/manual lists & report
+                rem_curated, rem_dupes, rem_hist = apply_rolling_duplicate_guard(
+                    state["clips"],
+                    state.get("dedup_history") or [],
+                    included=included,
+                    window_days=args.dedup_window_days,
+                    max_hamming=args.dedup_hamming_threshold,
+                )
+                state["dedup_history"] = rem_hist
                 rem_manual = sorted(
-                    [c for c in state["clips"].values() if c.get("status") != "curated"],
+                    [c for c in state["clips"].values() if c.get("status") == "manual_review"],
                     key=lambda c: c["filename"],
                 )
                 rem_props, rem_hold = propose_three_clip_shorts(
@@ -1365,6 +1925,7 @@ def main():
                 )
                 state["proposed_shorts"] = rem_props
                 state["holding_pool"] = rem_hold
+                state["duplicate_clips"] = rem_dupes
                 state["manual_review_clips"] = rem_manual
                 write_json_atomic(state_path, state)
                 write_proposition_markdown(prop_md, export_dir, state, yt)
@@ -1376,7 +1937,24 @@ def main():
                     expire_ms=8000,
                 )
 
-        print_status(state, export_dir, shorts_out_dir, yt)
+        if args.as_json:
+            print(json.dumps(build_curation_preview_report(state, export_dir, shorts_out_dir, yt, dry_run=False), indent=2))
+        else:
+            print_status(state, export_dir, shorts_out_dir, yt)
+
+    if args.dry_run:
+        _run_curation_body()
+        return
+
+    lock_path = state_path.parent / ".curator.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "w") as lock_fh:
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("[Curator] Another curator instance is already running; exiting.", flush=True)
+            return
+        _run_curation_body()
 
 
 if __name__ == "__main__":

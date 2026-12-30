@@ -6,6 +6,7 @@ import re
 import json
 import time
 import fcntl
+import hashlib
 import random
 import shutil
 import subprocess
@@ -27,20 +28,20 @@ os.environ.setdefault("MKL_NUM_THREADS", "4")
 os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "4")
 os.environ.setdefault("NUMEXPR_NUM_THREADS", "4")
 
+VERSION = "1.8.0"
+
 # Google API imports (loaded lazily if credentials present)
 SCOPES = [
     "https://www.googleapis.com/auth/youtube.upload",
     "https://www.googleapis.com/auth/youtube"
 ]
 
-CONFIG_DIR = Path.home() / ".config/youtube-upload"
-CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+CONFIG_DIR = Path(os.environ.get("ARENA_SHORTS_CONFIG_DIR", str(Path.home() / ".config/youtube-upload"))).expanduser()
 TOKEN_FILE = CONFIG_DIR / "token.json"
 CLIENT_SECRETS_FILE = CONFIG_DIR / "client_secrets.json"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 OVERRIDES_FILE = CONFIG_DIR / "clip_overrides.json"
 QUEUE_DIR = CONFIG_DIR / "queue"
-QUEUE_DIR.mkdir(parents=True, exist_ok=True)
 QUEUE_STATE_FILE = QUEUE_DIR / "state.json"
 QUEUE_LOCK_FILE = CONFIG_DIR / ".queue.lock"
 QUEUE_WORKER_LOCK_FILE = CONFIG_DIR / ".queue_worker.lock"
@@ -3437,10 +3438,41 @@ def _read_json_file(path: Path, default):
 
 def _write_json_atomic(path: Path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
-    os.replace(tmp_path, path)
+    tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}.{time.monotonic_ns()}")
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _write_text_atomic(path: Path, text: str, mode: int | None = None):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}.{time.monotonic_ns()}")
+    try:
+        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode if mode is not None else 0o644)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        if mode is not None:
+            os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
 
 
 @contextmanager
@@ -3466,19 +3498,39 @@ def _log_queue(msg: str):
         pass
 
 
-def _record_successful_upload(video_id: str, title: str):
+def _record_successful_upload(video_id: str, title: str, content_hash: str | None = None):
     with _queue_lock():
         history = _read_json_file(UPLOAD_HISTORY_FILE, [])
         if not isinstance(history, list):
             history = []
         now_ts = time.time()
-        history.append({
+        entry = {
             "ts": now_ts,
             "iso": datetime.fromtimestamp(now_ts).astimezone().isoformat(),
             "video_id": video_id,
             "title": title,
-        })
-        _write_json_atomic(UPLOAD_HISTORY_FILE, history[-100:])
+        }
+        if content_hash:
+            entry["content_hash"] = content_hash
+        history.append(entry)
+        _write_json_atomic(UPLOAD_HISTORY_FILE, history[-200:])
+
+
+def find_recent_uploaded_hash(content_hash: str, window_days: float = 30.0, now_ts: float | None = None) -> dict | None:
+    """Return matching upload history entry if `content_hash` was uploaded within `window_days`."""
+    if not content_hash:
+        return None
+    now = now_ts if now_ts is not None else time.time()
+    cutoff = now - max(0.0, float(window_days)) * 86400.0
+    history = _read_json_file(UPLOAD_HISTORY_FILE, [])
+    if not isinstance(history, list):
+        return None
+    for item in reversed(history):
+        if not isinstance(item, dict):
+            continue
+        if item.get("content_hash") == content_hash and float(item.get("ts") or 0.0) >= cutoff:
+            return item
+    return None
 
 
 def _next_pt_quota_reset_ts(now_ts: float = None) -> float:
@@ -3488,14 +3540,21 @@ def _next_pt_quota_reset_ts(now_ts: float = None) -> float:
     return next_mid.timestamp()
 
 
-def _compute_next_retry_at(reason: str, state: dict, now_ts: float = None) -> tuple:
-    now_ts = now_ts or time.time()
+def _compute_next_retry_at(reason: str, state: dict, now_ts: float = None, rng=None) -> tuple:
+    """
+    Compute jittered next retry timestamp and counters for upload backoff & quota recovery.
+    Returns `(next_ts, pt_day, hits_today, jitter_sec, consecutive_transient)`.
+    """
+    now_ts = now_ts if now_ts is not None else time.time()
+    rand = rng if rng is not None else random
     pt_day = datetime.fromtimestamp(now_ts, PT_TZ).strftime("%Y-%m-%d")
     prev_day = state.get("limit_hits_pt_day")
     hits_today = int(state.get("limit_hits_today", 0)) if prev_day == pt_day else 0
+    prev_transient = int(state.get("consecutive_transient_errors", 0)) if state.get("limit_reason") == "transientError" else 0
 
     if reason == "quotaExceeded":
-        return _next_pt_quota_reset_ts(now_ts), pt_day, hits_today + 1
+        jitter_sec = round(float(rand.uniform(30.0, 300.0)), 2)
+        return _next_pt_quota_reset_ts(now_ts) + jitter_sec, pt_day, hits_today + 1, jitter_sec, 0
 
     if reason == "uploadLimitExceeded":
         hits_today += 1
@@ -3511,42 +3570,111 @@ def _compute_next_retry_at(reason: str, state: dict, now_ts: float = None) -> tu
             if (now_ts + 900) <= slot_ts <= (now_ts + 14400):
                 candidate_slot_ts = slot_ts
 
-        # Space out probes (2h -> 3h -> 4h) so repeated checks don't exhaust the 10k API unit quota
+        # Space out probes (2h -> 3h -> 4h) + bounded jitter so probes never cluster on exact hour marks
         backoff_sec = 7200 if hits_today == 1 else (10800 if hits_today == 2 else 14400)
-        return (candidate_slot_ts or (now_ts + backoff_sec)), pt_day, hits_today
+        jitter_sec = round(float(rand.uniform(60.0, 420.0)), 2)
+        base_ts = candidate_slot_ts if candidate_slot_ts is not None else (now_ts + backoff_sec)
+        return base_ts + jitter_sec, pt_day, hits_today, jitter_sec, 0
 
-    return now_ts + 900, pt_day, hits_today
+    # Transient network / 5xx / 429 error: exponential backoff (60s -> 120s -> ... -> 3600s) + bounded jitter
+    consecutive = prev_transient + 1
+    base_delay = min(3600.0, 60.0 * (2 ** min(consecutive - 1, 6)))
+    jitter_sec = round(float(rand.uniform(0.0, base_delay * 0.2)), 2)
+    return now_ts + base_delay + jitter_sec, pt_day, hits_today, jitter_sec, consecutive
+
+
+def compute_media_content_hash(path: str | Path, chunk_size: int = 65536) -> str:
+    """Fast deterministic SHA-256 media fingerprint over size + head/mid/tail windows."""
+    p = Path(path)
+    if not p.is_file():
+        return ""
+    try:
+        size = p.stat().st_size
+        h = hashlib.sha256()
+        h.update(f"size:{size}:".encode("ascii"))
+        with open(p, "rb") as fh:
+            if size <= chunk_size * 3:
+                h.update(fh.read())
+            else:
+                h.update(fh.read(chunk_size))
+                mid_offset = max(0, (size // 2) - (chunk_size // 2))
+                fh.seek(mid_offset)
+                h.update(fh.read(chunk_size))
+                fh.seek(max(0, size - chunk_size))
+                h.update(fh.read(chunk_size))
+        return h.hexdigest()
+    except OSError:
+        return ""
 
 
 def _read_queue_state() -> dict:
+    if not QUEUE_STATE_FILE.is_file():
+        return {}
     with _queue_lock():
         state = _read_json_file(QUEUE_STATE_FILE, {})
         return state if isinstance(state, dict) else {}
 
 
 def _is_limit_cooldown_active(state: dict, now_ts: float = None) -> bool:
-    now_ts = now_ts or time.time()
+    now_ts = now_ts if now_ts is not None else time.time()
     return (
-        state.get("limit_reason") in ("uploadLimitExceeded", "quotaExceeded")
+        state.get("limit_reason") in ("uploadLimitExceeded", "quotaExceeded", "transientError")
         and float(state.get("next_retry_at", 0) or 0) > now_ts
     )
 
 
-def _record_limit_state(reason: str, now_ts: float = None) -> dict:
-    now_ts = now_ts or time.time()
+def _reconcile_quota_recovery(now_ts: float = None) -> dict:
+    """
+    Detect expired cooldowns / Pacific midnight quota rollovers and clear stale limit fields
+    while recording quota recovery telemetry. Active unexpired cooldowns are preserved.
+    Short-circuits without acquiring locks or creating directories if no state file exists.
+    """
+    if not QUEUE_STATE_FILE.is_file():
+        return {}
+    now_ts = now_ts if now_ts is not None else time.time()
+    with _queue_lock():
+        state = _read_json_file(QUEUE_STATE_FILE, {})
+        if not isinstance(state, dict):
+            return {}
+        reason = state.get("limit_reason")
+        next_retry = float(state.get("next_retry_at", 0) or 0)
+        if reason and next_retry > 0 and now_ts >= next_retry:
+            pt_day = datetime.fromtimestamp(now_ts, PT_TZ).strftime("%Y-%m-%d")
+            prev_day = state.get("limit_hits_pt_day")
+            if reason == "quotaExceeded" and prev_day and prev_day != pt_day:
+                state["quota_recoveries"] = int(state.get("quota_recoveries", 0)) + 1
+                state["last_quota_recovery_iso"] = datetime.fromtimestamp(now_ts).astimezone().isoformat()
+                state["limit_hits_today"] = 0
+                state["limit_hits_pt_day"] = pt_day
+            for k in (
+                "limit_reason", "limit_hit_at", "limit_hit_iso",
+                "next_retry_at", "next_retry_iso", "retry_jitter_sec",
+            ):
+                state.pop(k, None)
+            state["consecutive_transient_errors"] = 0
+            _write_json_atomic(QUEUE_STATE_FILE, state)
+        return state
+
+
+def _record_limit_state(reason: str, now_ts: float = None, rng=None) -> dict:
+    now_ts = now_ts if now_ts is not None else time.time()
     with _queue_lock():
         state = _read_json_file(QUEUE_STATE_FILE, {})
         if not isinstance(state, dict):
             state = {}
-        next_ts, pt_day, hits_today = _compute_next_retry_at(reason, state, now_ts=now_ts)
+        next_ts, pt_day, hits_today, jitter_sec, consecutive_transient = _compute_next_retry_at(
+            reason, state, now_ts=now_ts, rng=rng
+        )
         state.update({
             "limit_reason": reason,
             "limit_hit_at": now_ts,
             "limit_hit_iso": datetime.fromtimestamp(now_ts).astimezone().isoformat(),
             "next_retry_at": next_ts,
             "next_retry_iso": datetime.fromtimestamp(next_ts).astimezone().isoformat(),
+            "retry_jitter_sec": jitter_sec,
             "limit_hits_pt_day": pt_day,
             "limit_hits_today": hits_today,
+            "consecutive_transient_errors": consecutive_transient,
         })
         _write_json_atomic(QUEUE_STATE_FILE, state)
         return state
@@ -3555,9 +3683,15 @@ def _record_limit_state(reason: str, now_ts: float = None) -> dict:
 def _clear_limit_state():
     with _queue_lock():
         state = _read_json_file(QUEUE_STATE_FILE, {})
-        if isinstance(state, dict) and any(k in state for k in ("limit_reason", "next_retry_at", "limit_hit_at")):
-            for k in ("limit_reason", "limit_hit_at", "limit_hit_iso", "next_retry_at", "next_retry_iso"):
+        if isinstance(state, dict) and any(
+            k in state for k in ("limit_reason", "next_retry_at", "limit_hit_at", "consecutive_transient_errors")
+        ):
+            for k in (
+                "limit_reason", "limit_hit_at", "limit_hit_iso",
+                "next_retry_at", "next_retry_iso", "retry_jitter_sec",
+            ):
                 state.pop(k, None)
+            state["consecutive_transient_errors"] = 0
             _write_json_atomic(QUEUE_STATE_FILE, state)
 
 
@@ -3739,10 +3873,17 @@ def _enqueue_upload_job(
     final_uploaded_dir = Path(final_uploaded_dir_override) if final_uploaded_dir_override else (base_export_dir / "uploaded")
     shorts_archive_dir = Path(shorts_archive_dir_override) if shorts_archive_dir_override else (base_export_dir.parent / "shorts")
     safe_stem = re.sub(r'[^\w\-]', '_', orig_path.stem)[:48] or "clip"
-    job_id = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{os.getpid()}_{safe_stem}"
-    job_dir = QUEUE_DIR / job_id
+    base_job_id = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{os.getpid()}_{safe_stem}"
 
     with _queue_lock():
+        QUEUE_DIR.mkdir(parents=True, exist_ok=True)
+        job_id = base_job_id
+        job_dir = QUEUE_DIR / job_id
+        suffix = 1
+        while job_dir.exists():
+            job_id = f"{base_job_id}_{suffix}"
+            job_dir = QUEUE_DIR / job_id
+            suffix += 1
         job_dir.mkdir(parents=True, exist_ok=True)
         queued_source = None
         if orig_path.is_file():
@@ -3781,6 +3922,8 @@ def _enqueue_upload_job(
         for idx, spec in enumerate(pending_specs):
             part = dict(spec)
             src_media = part.get("file_path")
+            if src_media and not part.get("content_hash"):
+                part["content_hash"] = compute_media_content_hash(src_media)
             if src_media:
                 src_p = Path(src_media)
                 if keep_rendered_for_review:
@@ -3855,10 +3998,13 @@ def _enqueue_upload_job(
 
 def _is_transient_auth_error(exc: Exception) -> bool:
     msg = str(exc).lower()
+    if any(k in msg for k in ("invalid_grant", "unauthorized_client", "invalid_client", "token has been expired or revoked")):
+        return False
     return any(k in msg for k in (
         "name resolution", "temporary failure", "timed out", "connectionerror",
-        "max retries exceeded", "connection reset", "network is unreachable",
-        "502", "503", "504",
+        "max retries exceeded", "connection reset", "connection aborted",
+        "remote end closed", "network is unreachable", "ssl", "eof occurred",
+        "429", "500", "502", "503", "504",
     ))
 
 
@@ -3880,8 +4026,7 @@ def _authenticate_youtube(headless: bool = False):
         if creds and creds.expired and creds.refresh_token:
             try:
                 creds.refresh(Request())
-                with open(TOKEN_FILE, "w") as token:
-                    token.write(creds.to_json())
+                _write_text_atomic(TOKEN_FILE, creds.to_json(), mode=0o600)
             except Exception as e:
                 print("Token refresh failed:", e)
                 if headless and _is_transient_auth_error(e):
@@ -3897,8 +4042,7 @@ def _authenticate_youtube(headless: bool = False):
             notify("Authentication Required", "Please approve access in your browser for YouTube.", expire_ms=5000)
             flow = InstalledAppFlow.from_client_secrets_file(str(CLIENT_SECRETS_FILE), SCOPES)
             creds = flow.run_local_server(port=0)
-            with open(TOKEN_FILE, "w") as token:
-                token.write(creds.to_json())
+            _write_text_atomic(TOKEN_FILE, creds.to_json(), mode=0o600)
             notify("Authentication Successful!", "Saved credentials for YouTube.", expire_ms=3000)
 
     return build("youtube", "v3", credentials=creds), None
@@ -3948,8 +4092,13 @@ def _execute_video_upload_with_status(
     category_id: str,
     privacy: str,
     thumb_path: str = None,
+    max_chunk_retries: int = 3,
+    base_retry_delay: float = 2.0,
+    sleep_fn=time.sleep,
+    rng=None,
 ) -> tuple:
     from googleapiclient.http import MediaFileUpload
+    rand = rng if rng is not None else random
     body = {
         "snippet": {
             "title": title,
@@ -3971,18 +4120,29 @@ def _execute_video_upload_with_status(
     )
 
     response = None
-    try:
-        while response is None:
+    chunk_retries = 0
+    while response is None:
+        try:
             status, response = request.next_chunk()
+            chunk_retries = 0
             if status:
                 progress = int(status.progress() * 100)
                 print(f"Uploading ({Path(file_path).name}): {progress}%")
-    except Exception as e:
-        err_kind = _classify_upload_exception(e)
-        if err_kind:
-            print(f"[Upload Deferred] {err_kind}: {e}")
-            return None, None, err_kind
-        raise
+        except Exception as e:
+            err_kind = _classify_upload_exception(e)
+            if err_kind == "transientError" and chunk_retries < max(0, int(max_chunk_retries)):
+                chunk_retries += 1
+                delay = (float(base_retry_delay) * (2 ** (chunk_retries - 1))) + float(rand.uniform(0.0, 1.0))
+                print(
+                    f"[Upload Retry {chunk_retries}/{max_chunk_retries}] transientError on "
+                    f"{Path(file_path).name}; backing off {delay:.2f}s: {e}"
+                )
+                sleep_fn(delay)
+                continue
+            if err_kind:
+                print(f"[Upload Deferred] {err_kind}: {e}")
+                return None, None, err_kind
+            raise
 
     if not response or "id" not in response:
         return None, None, "transientError"
@@ -4043,12 +4203,13 @@ def process_upload_queue(force: bool = False, ignore_schedule: bool = False) -> 
             print("[Queue] Another queue worker is already running; skipping.")
             return 0
 
+        now_ts = time.time()
+        state = _reconcile_quota_recovery(now_ts=now_ts)
+
         jobs = _get_pending_job_dirs()
         if not jobs:
-            _clear_limit_state()
             return 0
 
-        now_ts = time.time()
         due_jobs = [
             item for item in jobs
             if ignore_schedule or float(item[2].get("scheduled_at") or 0.0) <= now_ts
@@ -4058,7 +4219,6 @@ def process_upload_queue(force: bool = False, ignore_schedule: bool = False) -> 
             print(f"[Queue] {len(jobs)} scheduled item(s) waiting; next upload at {_format_retry_time(next_sched)}.")
             return 0
 
-        state = _read_queue_state()
         if not force and float(state.get("next_retry_at", 0) or 0) > now_ts:
             print(
                 f"[Queue] {len(due_jobs)} due item(s) waiting ({state.get('limit_reason', 'cooldown')}); "
@@ -4172,7 +4332,7 @@ def process_upload_queue(force: bool = False, ignore_schedule: bool = False) -> 
                     break
 
                 if vid_id:
-                    _record_successful_upload(vid_id, part.get("title", ""))
+                    _record_successful_upload(vid_id, part.get("title", ""), content_hash=part.get("content_hash"))
                     _clear_limit_state()
                     link = f"https://www.youtube.com/shorts/{vid_id}" if part.get("kind") == "shorts" else vid_url
                     uploaded_links.append(link)
@@ -4229,28 +4389,59 @@ def process_upload_queue(force: bool = False, ignore_schedule: bool = False) -> 
         return 0
 
 
-def print_queue_status():
+def get_queue_status_dict(now_ts: float | None = None) -> dict:
+    now = now_ts if now_ts is not None else time.time()
+    state = _reconcile_quota_recovery(now_ts=now)
     jobs = _get_pending_job_dirs()
-    state = _read_queue_state()
-    now_ts = time.time()
-    print(f"Pending queued clips: {len(jobs)}")
+    serialized = []
+    for idx, (_, job_dir, data) in enumerate(jobs, 1):
+        sched_ts = data.get("scheduled_at")
+        serialized.append({
+            "index": idx,
+            "id": data.get("id", job_dir.name),
+            "source_name": Path(data.get("source_video_path", job_dir.name)).name,
+            "parts": [p.get("kind", "video") for p in data.get("pending_parts", [])],
+            "scheduled_at": float(sched_ts) if sched_ts else None,
+            "scheduled_iso": data.get("scheduled_iso"),
+            "due": (float(sched_ts) <= now) if sched_ts else True,
+            "attempts": int(data.get("attempts", 0)),
+            "reason": data.get("reason"),
+            "review_mode": bool(data.get("keep_rendered_for_review")),
+        })
+    return {
+        "tool": "shorts_uploader",
+        "version": VERSION,
+        "timestamp": now,
+        "pending_count": len(serialized),
+        "cooldown_active": _is_limit_cooldown_active(state, now_ts=now),
+        "limit_state": state,
+        "jobs": serialized,
+    }
+
+
+def print_queue_status(as_json: bool = False):
+    report = get_queue_status_dict()
+    if as_json:
+        print(json.dumps(report, indent=2))
+        return
+    state = report["limit_state"]
+    print(f"Pending queued clips: {report['pending_count']}")
     if state.get("limit_reason"):
         print(
             f"Active limit state  : {state['limit_reason']} "
             f"(hit {_format_retry_time(state.get('limit_hit_at'))}, "
-            f"next retry {_format_retry_time(state.get('next_retry_at'))})"
+            f"next retry {_format_retry_time(state.get('next_retry_at'))}, "
+            f"jitter={state.get('retry_jitter_sec', 0)}s)"
         )
     else:
         print("Active limit state  : none")
-    for idx, (_, job_dir, data) in enumerate(jobs, 1):
-        src_name = Path(data.get("source_video_path", job_dir.name)).name
-        parts_str = ", ".join(p.get("kind", "video") for p in data.get("pending_parts", []))
-        sched_ts = data.get("scheduled_at")
-        if sched_ts:
-            sched_str = "due now" if float(sched_ts) <= now_ts else f"scheduled {_format_retry_time(float(sched_ts))}"
+    for item in report["jobs"]:
+        parts_str = ", ".join(item["parts"])
+        if item["scheduled_at"]:
+            sched_str = "due now" if item["due"] else f"scheduled {_format_retry_time(item['scheduled_at'])}"
         else:
             sched_str = "immediate"
-        print(f"  {idx}. {src_name} [{parts_str}] | {sched_str} | attempts={data.get('attempts', 0)} | reason={data.get('reason')}")
+        print(f"  {item['index']}. {item['source_name']} [{parts_str}] | {sched_str} | attempts={item['attempts']} | reason={item['reason']}")
 
 
 def upload_video(video_path: str, enemy: str = None, weapon: str = None, special_play: str = None, custom_title: str = None, prompt: bool = False, shorts: bool = None, shorts_style: str = None, dual_upload: bool = None, cut_on_death: bool = None, include_hud: bool = None, player: str = None, custom_desc: str = None, action_slowmo: bool = None, slowmo_speed: float = None, action_zoom: bool = None, action_emojis: bool = None, action_audio: bool = None, start_time: float = None, force_upload: bool = False, output_short_path: str = None, schedule_at: float = None, queue_only: bool = False, keep_rendered_for_review: bool = False):
@@ -4434,6 +4625,7 @@ def upload_video(video_path: str, enemy: str = None, weapon: str = None, special
                 "category_id": cat_id,
                 "privacy": privacy,
                 "delete_media_on_done": True,
+                "content_hash": compute_media_content_hash(shorts_target),
             })
 
         if should_dual:
@@ -4453,6 +4645,7 @@ def upload_video(video_path: str, enemy: str = None, weapon: str = None, special
                 "category_id": cat_id,
                 "privacy": privacy,
                 "delete_media_on_done": bool(temp_trimmed_source and video_path == temp_trimmed_source),
+                "content_hash": compute_media_content_hash(video_path),
             })
     else:
         w_title, w_desc, w_tags = generate_metadata(video_path, config, enemy, weapon, special_play, custom_title, is_shorts=False, server_info=server_info, player=player_name, custom_desc=custom_desc)
@@ -4471,6 +4664,7 @@ def upload_video(video_path: str, enemy: str = None, weapon: str = None, special
             "category_id": cat_id,
             "privacy": privacy,
             "delete_media_on_done": bool(temp_trimmed_source and video_path == temp_trimmed_source),
+            "content_hash": compute_media_content_hash(video_path),
         })
 
     if not upload_parts:
@@ -4495,7 +4689,7 @@ def upload_video(video_path: str, enemy: str = None, weapon: str = None, special
         return upload_parts[0]["file_path"]
 
     # If a daily limit cooldown is already active, queue right away without wasting API quota
-    queue_state = _read_queue_state()
+    queue_state = _reconcile_quota_recovery()
     if not force_upload and _is_limit_cooldown_active(queue_state):
         limit_reason = queue_state.get("limit_reason", "uploadLimitExceeded")
         _, total_pending = _enqueue_upload_job(
@@ -4540,7 +4734,7 @@ def upload_video(video_path: str, enemy: str = None, weapon: str = None, special
         )
 
         if vid_id:
-            _record_successful_upload(vid_id, part["title"])
+            _record_successful_upload(vid_id, part["title"], content_hash=part.get("content_hash"))
             _clear_limit_state()
             link = f"https://www.youtube.com/shorts/{vid_id}" if part["kind"] == "shorts" else vid_url
             uploaded_links.append(link)
@@ -4590,9 +4784,11 @@ def upload_video(video_path: str, enemy: str = None, weapon: str = None, special
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description="Quake Live / Arena FPS YouTube Shorts Uploader")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     parser.add_argument("video", nargs="?", default=None, help="Path to video file")
     parser.add_argument("--process-queue", action="store_true", help="Upload pending queued clips whose scheduled time and cooldown are due")
     parser.add_argument("--queue-status", action="store_true", help="Display pending upload queue status")
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output for --queue-status")
     parser.add_argument("--force-queue", "--force-upload", dest="force_queue", action="store_true", help="Ignore cooldown backoff when uploading or draining queue")
     parser.add_argument("--ignore-schedule", action="store_true", help="Process future-scheduled queued items immediately")
     parser.add_argument("--queue-only", action="store_true", help="Render and enqueue clip without uploading immediately")
@@ -4628,7 +4824,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     if args.queue_status:
-        print_queue_status()
+        print_queue_status(as_json=args.as_json)
         sys.exit(0)
     if args.process_queue:
         sys.exit(process_upload_queue(force=args.force_queue, ignore_schedule=args.ignore_schedule))
